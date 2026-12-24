@@ -1,0 +1,2344 @@
+# -*- coding: utf-8 -*-
+"""Persistent, reviewed Eitaa sending queue."""
+from __future__ import annotations
+
+import base64
+import csv
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import secrets
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+APP = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "EitaaSender" / "data"
+APP.mkdir(parents=True, exist_ok=True)
+PROFILE = Path.home() / "EitaaProfile"
+CURRENT = APP / "current.json"
+LOCK = APP / "instance.json"
+AUTO_TEST_LIMIT = 4
+MAX_RANGE_END = 1000
+MAX_RANGE_SIZE = MAX_RANGE_END
+MAX_RECIPIENTS = MAX_RANGE_END
+PAGE_SIZE = 50
+CONSENT_FIELDS = ("peer_id","name","consent_status","consent_at","consent_source")
+MAX_IMAGE = 8 * 1024 * 1024
+MAX_MEDIA = 100 * 1024 * 1024
+MEDIA_EXTENSIONS = {"image": {".png", ".jpg", ".jpeg", ".webp"}, "video": {".mp4", ".webm", ".mov", ".mkv"}, "audio": {".mp3", ".m4a", ".aac", ".wav", ".ogg", ".opus", ".flac"}}
+MEDIA_LABELS = {"image": "تصویر", "video": "ویدیو", "audio": "فایل صوتی"}
+PERSONAL_FILTER_ID = "10"
+TAB = f'[role="tab"][data-filter-id="{PERSONAL_FILTER_ID}"]'
+CHAT_LIST = 'ul[aria-label="Chats: شخصی"]:visible'
+ROWS = 'a.chatlist-chat[data-peer-id]'
+MAIN_SEARCH_TOGGLE = "#main-search"
+SEARCH_INPUT = (
+    "#search-container input, .search-super input.input-search-input, "
+    "input.input-search-input, .search-input input"
+)
+CHAT_LIST_SCROLL_JS = """(ul, options) => {
+    let e=ul, fallback=null, scroller=null;
+    while (e && e!==document.documentElement) {
+        if (e.clientHeight>0 && /auto|scroll|overlay/.test(getComputedStyle(e).overflowY)) {
+            if (!fallback) fallback=e;
+            if (e.scrollHeight>e.clientHeight+1) { scroller=e; break; }
+        }
+        e=e.parentElement;
+    }
+    scroller=scroller||fallback;
+    if (!scroller) return null;
+    const prev=scroller.scrollTop;
+    const maximum=Math.max(0,scroller.scrollHeight-scroller.clientHeight);
+    let next=prev;
+    if (options.mode==='top') next=0;
+    else if (options.mode==='seek') next=Math.max(0,Math.min(maximum,options.target));
+    else if (options.mode==='advance') next=Math.min(maximum,prev+Math.max(1,scroller.clientHeight*(options.stride||0.55)));
+    if (next!==prev) scroller.scrollTo({top:next,behavior:'instant'});
+    return {before:prev,after:scroller.scrollTop,max:maximum};
+}"""
+LIST_ROWS_JS = r"""ul => {
+    const top=ul.getBoundingClientRect().top;
+    return [...ul.querySelectorAll('a.chatlist-chat[data-peer-id]')]
+        .filter(el => el.getBoundingClientRect().height>0)
+        .map(el => {
+            const id=el.dataset.peerId;
+            const name=el.querySelector('.peer-title')?.innerText?.trim()||'';
+            const text=(el.innerText||'').replace(/\u200c/g,'');
+            const eligible=Boolean(name && /^\d+$/.test(id) && name !== 'ایتا' &&
+                name !== 'پیام‌های ذخیره شده' && name !== 'پیام های ذخیره شده' &&
+                !text.includes('تبلیغات') && !text.includes('پیامهای ذخیره شده'));
+            return {id,name,eligible,pos:Math.round(el.getBoundingClientRect().top-top)};
+        })
+        .filter(p=>/^-?\d+$/.test(p.id))
+        .sort((a,b)=>a.pos-b.pos);
+}"""
+RESOLVE_SUBJECT_JS = r"""() => {
+    const tryParse = (s) => { try { return JSON.parse(s); } catch { return null; } };
+    const pick = (obj, depth = 0) => {
+        if (!obj || depth > 10) return null;
+        if (typeof obj === "number" && obj > 10000) return String(obj);
+        if (typeof obj === "string" && /^\d{5,20}$/.test(obj)) return obj;
+        if (Array.isArray(obj)) {
+            for (const item of obj) {
+                const got = pick(item, depth + 1);
+                if (got) return got;
+            }
+            return null;
+        }
+        if (typeof obj === "object") {
+            for (const key of ["id", "userId", "user_id", "selfId", "peerId", "peer_id"]) {
+                const val = obj[key];
+                if (val != null && /^\d{5,20}$/.test(String(val))) return String(val);
+            }
+            for (const val of Object.values(obj)) {
+                const got = pick(val, depth + 1);
+                if (got) return got;
+            }
+        }
+        return null;
+    };
+    for (const store of [localStorage, sessionStorage]) {
+        for (let i = 0; i < store.length; i++) {
+            const value = store.getItem(store.key(i));
+            if (!value) continue;
+            const parsed = tryParse(value);
+            const fromParsed = pick(parsed);
+            if (fromParsed) return fromParsed;
+            const fromRaw = pick(value);
+            if (fromRaw) return fromRaw;
+        }
+    }
+    const inputs = document.querySelectorAll('div.input-message-input[data-peer-id]');
+    for (const node of inputs) {
+        const pid = node.getAttribute('data-peer-id');
+        if (pid && /^\d{5,20}$/.test(pid)) return pid;
+    }
+    return null;
+}"""
+
+
+def now():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def norm(value):
+    return (value or "").translate(dict.fromkeys(map(ord, "\u200b\u200c\u200d\u200e\u200f\ufeff"))).strip()
+
+
+_PERSIAN_DIGITS = "۰۱۲۳۴۵۶۷۸۹"
+_ASCII_DIGITS = "0123456789"
+_DIGITS_TO_ASCII = str.maketrans(_PERSIAN_DIGITS, _ASCII_DIGITS)
+
+
+def digits_to_ascii(value):
+    return (value or "").translate(_DIGITS_TO_ASCII)
+
+
+def atomic_json(path, obj):
+    fd, temp = tempfile.mkstemp(prefix=path.stem + "_", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(obj, file, ensure_ascii=False, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def fingerprint(message, image_hash):
+    return hashlib.sha256(json.dumps([message, image_hash], ensure_ascii=False).encode()).hexdigest()
+
+
+def check_image(data_url):
+    if not data_url:
+        return None, None, None
+    if not isinstance(data_url, str) or len(data_url) > MAX_IMAGE * 2:
+        raise ValueError("حجم تصویر بیش از حد مجاز است.")
+    match = re.fullmatch(r"data:(image/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\r\n]+)", data_url)
+    if not match:
+        raise ValueError("فقط PNG، JPEG و WEBP پشتیبانی می‌شوند.")
+    raw = base64.b64decode(match[2], validate=True)
+    if not raw or len(raw) > MAX_IMAGE:
+        raise ValueError("حجم تصویر حداکثر ۸ مگابایت است.")
+    mime = match[1]
+    valid = (mime == "image/png" and raw.startswith(b"\x89PNG\r\n\x1a\n")) or (mime == "image/jpeg" and raw.startswith(b"\xff\xd8\xff")) or (mime == "image/webp" and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
+    if not valid:
+        raise ValueError("ساختار تصویر با نوع اعلام‌شده سازگار نیست.")
+    extension = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}[mime]
+    return raw, extension, hashlib.sha256(raw).hexdigest()
+
+
+
+def media_info(path_value, kind):
+    if kind not in MEDIA_EXTENSIONS or not isinstance(path_value, (str, Path)):
+        raise ValueError("نوع فایل پیوست نامعتبر است.")
+    path = Path(path_value).resolve(strict=True)
+    if not path.is_file() or path.suffix.lower() not in MEDIA_EXTENSIONS[kind]:
+        raise ValueError("پسوند فایل با نوع رسانه انتخاب‌شده سازگار نیست.")
+    limit = MAX_IMAGE if kind == "image" else MAX_MEDIA
+    size = path.stat().st_size
+    if not 0 < size <= limit:
+        raise ValueError(f"حجم فایل باید بیشتر از صفر و حداکثر {limit // (1024*1024)} مگابایت باشد (محدودیت محلی برنامه).")
+    digest = hashlib.sha256()
+    count = 0
+    with path.open("rb") as source:
+        first = source.read(16)
+        if kind == "image":
+            suffix = path.suffix.lower()
+            valid = ((suffix == ".png" and first.startswith(b"\x89PNG\r\n\x1a\n")) or
+                     (suffix in (".jpg", ".jpeg") and first.startswith(b"\xff\xd8\xff")) or
+                     (suffix == ".webp" and first[:4] == b"RIFF" and first[8:12] == b"WEBP"))
+            if not valid:
+                raise ValueError("ساختار تصویر با پسوند آن سازگار نیست.")
+        source.seek(0)
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            count += len(chunk)
+            if count > limit:
+                raise ValueError("فایل در زمان خواندن از محدودیت حجم عبور کرد.")
+            digest.update(chunk)
+    if count != size:
+        raise ValueError("فایل هنگام انتخاب تغییر کرد؛ دوباره انتخاب کنید.")
+    return {"path":path, "size":size, "hash":digest.hexdigest(), "kind":kind, "suffix":path.suffix.lower(), "name":path.name}
+
+
+def copy_media(info, target):
+    # Copy to a campaign-specific immutable snapshot, checking bytes while copying.
+    fd, temp = tempfile.mkstemp(prefix="media_copy_", suffix=".tmp", dir=target.parent)
+    digest = hashlib.sha256(); count = 0
+    try:
+        with os.fdopen(fd,"wb") as out, info["path"].open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                count += len(chunk)
+                if count > info["size"]:
+                    raise ValueError("فایل اصلی تغییر کرده است؛ دوباره انتخاب کنید.")
+                digest.update(chunk);out.write(chunk)
+            out.flush();os.fsync(out.fileno())
+        if count != info["size"] or digest.hexdigest() != info["hash"]:
+            raise ValueError("فایل اصلی هنگام کپی تغییر کرده است؛ دوباره انتخاب کنید.")
+        os.replace(temp,target)
+    finally:
+        if os.path.exists(temp):os.unlink(temp)
+
+
+def attachment_path(state):
+    return state.get("media_path") or state.get("image_path")
+
+
+def attachment_kind(state):
+    if state.get("media_type") in MEDIA_EXTENSIONS:return state["media_type"]
+    return "image" if state.get("image_path") else None
+
+
+def chooser_accepts(accept, kind, suffix):
+    # Empty accept means a generic file chooser. File extension and MIME filters
+    # must otherwise allow this format; never override the site's input filter.
+    tokens = {x.strip().lower() for x in (accept or "").split(",") if x.strip()}
+    if not tokens or "*/*" in tokens or suffix in tokens or kind+"/*" in tokens:
+        return True
+    guess = mimetypes.guess_type("file"+suffix)[0]
+    compatible = {".mp3":{"audio/mpeg","audio/mp3"},".m4a":{"audio/mp4","audio/x-m4a"},".aac":{"audio/aac"},".wav":{"audio/wav","audio/x-wav","audio/vnd.wave"},".ogg":{"audio/ogg","application/ogg"},".opus":{"audio/opus","audio/ogg","application/ogg"},".flac":{"audio/flac","audio/x-flac"},".mp4":{"video/mp4"},".mov":{"video/quicktime"},".mkv":{"video/x-matroska"},".webm":{"video/webm"}}
+    return bool(tokens.intersection(set(compatible.get(suffix,set()))|({guess} if guess else set())))
+
+
+WARNING_JS = r"""
+() => {
+    const signals = /محدود|هرزنامه|اسپم|مسدود|خطای ارسال|ارسال ناموفق|امکان ارسال ندار|امکان ارسال پیام وجود ندار|تلاش مجدد|بعداً تلاش|تعداد درخواست|flood|rate.?limit|too many requests|spam|restricted|blocked|send failed|failed to send|try again later/i;
+    for (const el of document.querySelectorAll('[role="alert"],[role="alertdialog"],[role="dialog"],[aria-live="assertive"],.toast,.popup,.notification,.snackbar')) {
+        const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+        if (!r.width || !r.height || r.bottom <= 0 || r.top >= innerHeight || s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') continue;
+        const text = (el.innerText || el.textContent || '').trim();
+        if (text && signals.test(text)) return text.slice(0,250);
+    }
+    return null;
+}
+"""
+
+
+def validate_consent(row):
+    peer=row.get("id","")
+    name=row.get("name","")
+    source=row.get("consent_source","")
+    date=row.get("consent_at","")
+    if not isinstance(peer,str) or not re.fullmatch(r"[0-9]{1,24}",peer) or int(peer)==0:
+        raise ValueError("شناسه مخاطب معتبر نیست.")
+    if not isinstance(name,str) or not 1<=len(name)<=180 or any(ord(c)<32 for c in name):
+        raise ValueError("نام مخاطب باید مشخص باشد.")
+    if row.get("consent_status")!="granted" or not isinstance(source,str) or not 1<=len(source)<=300 or any(ord(c)<32 for c in source):
+        raise ValueError("رضایت ثبت‌شده و مرجع آن لازم است.")
+    if not isinstance(date,str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}",date):
+        raise ValueError("تاریخ رضایت باید به شکل YYYY-MM-DD باشد.")
+    try:day=datetime.strptime(date,"%Y-%m-%d").date()
+    except ValueError:raise ValueError("تاریخ رضایت معتبر نیست.")
+    if day>datetime.now().astimezone().date():
+        raise ValueError("تاریخ رضایت در آینده است.")
+
+
+def read_consent_csv(path, stop=None):
+    """Read only a user-provided roster; do not collect browser contacts."""
+    rows=[];seen=set();revoked=0
+    with Path(path).open("r",encoding="utf-8-sig",newline="") as stream:
+        reader=csv.DictReader(stream)
+        if reader.fieldnames is None or any(k not in reader.fieldnames for k in CONSENT_FIELDS):
+            raise ValueError("ستون‌های فایل CSV با الگوی رضایت سازگار نیست.")
+        for ix,raw in enumerate(reader,2):
+            if stop and stop.is_set():raise RuntimeError("دریافت فایل متوقف شد.")
+            try:
+                peer=(raw.get("peer_id") or "").strip()
+                status=(raw.get("consent_status") or "").strip().lower()
+                if not re.fullmatch(r"[0-9]{1,24}",peer) or int(peer)==0 or peer in seen:
+                    raise ValueError("شناسه نامعتبر یا تکراری است.")
+                seen.add(peer)
+                if status=="revoked":
+                    revoked+=1
+                    continue
+                row={"id":peer,"name":(raw.get("name") or "").strip(),"consent_status":status,
+                     "consent_at":(raw.get("consent_at") or "").strip(),
+                     "consent_source":(raw.get("consent_source") or "").strip()}
+                validate_consent(row)
+                row["rank"]=len(rows)+1
+                rows.append(row)
+            except ValueError as exc:
+                raise ValueError(f"ردیف {ix}: {exc}")
+    if not rows:raise ValueError("هیچ مخاطب دارای رضایت فعال در فایل نیست.")
+    return rows,revoked
+
+
+class DuplicateRecipientsError(ValueError):
+    def __init__(self, submitted, uncertain):
+        self.submitted=tuple(submitted)
+        self.uncertain=tuple(uncertain)
+        super().__init__("بعضی گیرندگان سابقه ارسال ثبت‌شده یا نامشخص دارند؛ پیش از ادامه بررسی کنید.")
+
+
+class Application:
+    def __init__(
+        self,
+        data_dir=APP,
+        profile=PROFILE,
+        send_key="Enter",
+        *,
+        account_id="default",
+        license_id=None,
+        bound_eitaa_subject=None,
+        license_client=None,
+        on_license_bound=None,
+        license_token_provider=None,
+    ):
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.profile = Path(profile)
+        if send_key not in ("Enter", "Control+Enter"):
+            raise ValueError("کلید ارسال نامعتبر است.")
+        self.send_key = send_key
+        self.account_id = account_id
+        self.license_id = license_id
+        self.bound_eitaa_subject = bound_eitaa_subject
+        self.license_client = license_client
+        self.on_license_bound = on_license_bound
+        self.license_token_provider = license_token_provider
+        self.current = self.data_dir / "current.json"
+        self.mutex = threading.RLock()
+        self.stop_event = threading.Event()
+        self.manual_event = threading.Event()
+        self.manual_decision = None
+        self.manual_prompt = None
+        self.busy = False
+        self.phase = "آماده"
+        self.logs = []
+        self.preview = []
+        self.preview_token = None
+        self.preview_source = "personal"
+        self.state = None
+        self.login_ready = False
+        self.load()
+
+    def log(self, message):
+        with self.mutex:
+            self.logs.append(f"{datetime.now().strftime('%H:%M:%S')}  {str(message)[:600]}")
+            self.logs = self.logs[-70:]
+
+    def load(self):
+        if not self.current.exists():
+            return
+        raw = read_json(self.current)
+        cid = raw.get("id", "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", cid):
+            raise RuntimeError("Invalid campaign record")
+        self.state = read_json(self.data_dir / f"campaign_{cid}.json")
+        people = self.state.get("recipients", [])
+        ids = [r.get("id") for r in people]
+        imported=self.state.get("source")=="consent_csv"
+        walking=self.state.get("source")=="walk_personal"
+        if ((not people and not walking) or (not imported and not walking and len(people)>MAX_RECIPIENTS) or len(set(ids)) != len(ids)
+                or any(not isinstance(i, str) or not re.fullmatch(r"\d+", i) for i in ids)
+                or any(r.get("status") not in {"pending", "sending", "submitted", "unknown", "cancelled"} for r in people)):
+            raise RuntimeError("Invalid campaign record. No messages will be sent.")
+        if imported:
+            for person in people:validate_consent(person)
+        changed = False
+        for person in people:
+            if person["status"] == "sending":
+                person["status"] = "pending"
+                person["error"] = "اجرای قبلی هنگام ارسال متوقف شده است؛ ارسال نشده در نظر گرفته می‌شود."
+                self.state["paused"] = True
+                self.state["pause_reason"] = "ارسال قطع شد"
+                changed = True
+        if changed:
+            self.save()
+
+    def save(self):
+        with self.mutex:
+            self.state["updated_at"] = now()
+            atomic_json(self.data_dir / f"campaign_{self.state['id']}.json", self.state)
+            atomic_json(self.current, {"id": self.state["id"]})
+
+    def blocklist_path(self):
+        return self.data_dir / "blocklist.json"
+
+    def read_blocklist(self):
+        path = self.blocklist_path()
+        if not path.exists():
+            return {"opt_out_token": "", "blocked": {}}
+        raw = read_json(path)
+        blocked = raw.get("blocked") or {}
+        if isinstance(blocked, list):
+            blocked = {str(r.get("id")): r for r in blocked if r.get("id")}
+        elif isinstance(blocked, dict):
+            blocked = {str(k): v for k, v in blocked.items()}
+        else:
+            blocked = {}
+        token = digits_to_ascii(str(raw.get("opt_out_token") or "").strip())
+        if token and not re.fullmatch(r"\d{1,4}", token):
+            token = ""
+        return {"opt_out_token": token, "blocked": blocked}
+
+    def write_blocklist(self, doc):
+        atomic_json(self.blocklist_path(), doc)
+
+    def blocked_ids(self):
+        return set(self.read_blocklist()["blocked"].keys())
+
+    def blocked_rows(self):
+        doc = self.read_blocklist()
+        rows = []
+        for pid, row in doc["blocked"].items():
+            rows.append(
+                {
+                    "id": pid,
+                    "name": (row or {}).get("name") or pid,
+                    "reason": (row or {}).get("reason") or "manual",
+                    "blocked_at": (row or {}).get("blocked_at"),
+                    "note": (row or {}).get("note"),
+                }
+            )
+        rows.sort(key=lambda r: r.get("blocked_at") or "", reverse=True)
+        return rows
+
+    def opt_out_token(self):
+        return self.read_blocklist().get("opt_out_token") or ""
+
+    def set_opt_out_token(self, token):
+        token = digits_to_ascii((token or "").strip())
+        if token and not re.fullmatch(r"\d{1,4}", token):
+            raise ValueError("شاخص انصراف باید ۱ تا ۴ رقم باشد (فقط عدد).")
+        with self.mutex:
+            doc = self.read_blocklist()
+            doc["opt_out_token"] = token
+            self.write_blocklist(doc)
+        self.log("شاخص انصراف " + (f"«{token}» تنظیم شد." if token else "خاموش شد."))
+
+    def is_peer_blocked(self, peer_id):
+        return str(peer_id) in self.read_blocklist()["blocked"]
+
+    def block_peer(self, peer_id, name=None, reason="manual", note=None):
+        peer_id = str(peer_id)
+        with self.mutex:
+            doc = self.read_blocklist()
+            doc["blocked"][peer_id] = {
+                "name": name or peer_id,
+                "reason": reason,
+                "note": (note or "")[:120] or None,
+                "blocked_at": now(),
+            }
+            self.write_blocklist(doc)
+        self.log(f"مسدود شد: {name or peer_id} (شناسه {peer_id}).")
+
+    def unblock_peer(self, peer_id):
+        peer_id = str(peer_id)
+        with self.mutex:
+            doc = self.read_blocklist()
+            row = doc["blocked"].pop(peer_id, None)
+            self.write_blocklist(doc)
+        if row:
+            self.log(f"از مسدودی خارج شد: {row.get('name') or peer_id}")
+
+    def block_peers_manual(self, peers):
+        if not peers:
+            return 0
+        count = 0
+        for row in peers:
+            pid = str(row.get("id") or "")
+            if not pid or not re.fullmatch(r"\d+", pid):
+                continue
+            self.block_peer(pid, row.get("name"), reason="manual")
+            count += 1
+        return count
+
+    def message_is_opt_out_token(self, text, token):
+        token_a = digits_to_ascii((token or "").strip())
+        if not token_a or not re.fullmatch(r"\d{1,4}", token_a):
+            return False
+        compact = re.sub(r"\s+", "", norm(text or ""))
+        if not compact:
+            return False
+        if re.search(r"[A-Za-z\u0600-\u06FF]", compact):
+            return False
+        return digits_to_ascii(compact) == token_a
+
+    def last_visible_chat_message(self, page):
+        try:
+            return page.evaluate("""() => {
+                const vis = (el) => {
+                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                    return r.width > 4 && r.height > 4 && s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                const center = document.querySelector('.bubbles-inner, .bubbles, .chat');
+                if (!center) return '';
+                const bubbles = [...center.querySelectorAll('.bubble')].filter(vis);
+                const last = bubbles[bubbles.length - 1];
+                if (!last) return '';
+                const pick = last.querySelector('.message, .text-content, .translatable-message, .bubble-content');
+                return ((pick || last).innerText || '').replace(/\\u200c/g, ' ').trim();
+            }""") or ""
+        except Exception:
+            return ""
+
+    def enforce_send_policy(self, page, network, person):
+        self.check(page, network)
+        pid = str(person["id"])
+        if self.is_peer_blocked(pid):
+            raise RuntimeError(f"مخاطب در لیست مسدودی برنامه است: {person.get('name') or pid}")
+        token = self.opt_out_token()
+        if not token:
+            return
+        last = self.last_visible_chat_message(page)
+        if self.message_is_opt_out_token(last, token):
+            self.block_peer(pid, person.get("name"), reason="opt_out", note=last[:80])
+            raise RuntimeError(
+                f"آخرین پیام گفتگو «{last}» با شاخص انصراف ({token}) یکی است؛ به لیست مسدودی اضافه شد."
+            )
+
+    def view(self, preview_page=None, status_page=None, page_size=PAGE_SIZE):
+        with self.mutex:
+            preview=self.preview
+            preview_total=len(preview)
+            preview_pages=max(1,(preview_total+page_size-1)//page_size)
+            pp=max(0,min(preview_page or 0,preview_pages-1))
+            if preview_page is not None:preview=preview[pp*page_size:(pp+1)*page_size]
+            state=None
+            if self.state:
+                people=self.state.get("recipients",[])
+                summary={k:0 for k in ("submitted","pending","sending","unknown","cancelled")}
+                first_unknown=None
+                for i,row in enumerate(people):
+                    summary[row["status"]]+=1
+                    if row["status"]=="unknown" and first_unknown is None:first_unknown=i//page_size
+                total=len(people)
+                pages=max(1,(total+page_size-1)//page_size)
+                sp=max(0,min(status_page or 0,pages-1))
+                state={k:v for k,v in self.state.items() if k not in ("media_path","image_path","recipients")}
+                state.update(summary=dict(summary,total=total),page=sp,pages=pages,unknown_page=first_unknown)
+                state["recipients"]=[dict(r) for r in (people if status_page is None else people[sp*page_size:(sp+1)*page_size])]
+            bl = self.read_blocklist()
+            blocked_ids = set(bl["blocked"].keys())
+            preview_out = []
+            for r in preview:
+                row = dict(r)
+                row["blocked"] = row.get("id") in blocked_ids
+                preview_out.append(row)
+            return {"busy":self.busy,"phase":self.phase,"preview":preview_out,
+                    "preview_token":self.preview_token,"preview_source":self.preview_source,
+                    "preview_total":preview_total,"preview_page":pp,"preview_pages":preview_pages,
+                    "state":state,"logs":list(self.logs),"manual":dict(self.manual_prompt) if self.manual_prompt else None,
+                    "login_ready":self.login_ready,
+                    "blocked_ids": list(blocked_ids), "blocked": self.blocked_rows(),
+                    "opt_out_token": bl.get("opt_out_token") or ""}
+
+    def import_consent(self,path):
+        with self.mutex:
+            self.preview=[];self.preview_token=None;self.preview_source="consent_csv"
+        rows,revoked=read_consent_csv(path,self.stop_event)
+        with self.mutex:
+            self.preview=rows
+            self.preview_token=secrets.token_hex(16)
+        self.log(f"فایل رضایت: {len(rows)} مخاطب فعال؛ {revoked} مخاطب لغو رضایت کنار گذاشته شد.")
+        self.log("فهرست رضایت‌داده بارگذاری شد؛ ارسال به‌صورت خودکار انجام می‌شود.")
+
+    def preview_ids(self,token):
+        with self.mutex:
+            if not token or token!=self.preview_token:raise ValueError("پیش‌نمایش تغییر کرده است.")
+            return [r["id"] for r in self.preview]
+
+    def ensure_license_allowed(self):
+        client = self.license_client
+        if client is None or not client.enforce:
+            return
+        if client.offline:
+            raise ValueError("برای استفاده از برنامه اینترنت را وصل کنید و «تلاش مجدد» را بزنید.")
+        state = client.current_state(self.account_id)
+        if state == "allowed":
+            return
+        if state == "need_key":
+            raise ValueError("برای این حساب کلید فعال‌سازی یکبارمصرف لازم است.")
+        if state == "need_bind":
+            raise ValueError("پس از فعال‌سازی، وارد حساب ایتا شوید تا لایسنس متصل شود.")
+        if state == "identity_mismatch":
+            raise ValueError("اکانت ایتا عوض شده است؛ کلید فعال‌سازی جدید لازم است.")
+        if state == "revoked":
+            raise ValueError("لایسنس این حساب لغو شده است.")
+        raise ValueError("لایسنس معتبر نیست.")
+
+    def resolve_signed_in_subject(self, page):
+        try:
+            subject = page.evaluate(RESOLVE_SUBJECT_JS)
+        except Exception:
+            subject = None
+        if subject is not None:
+            subject = str(subject).strip()
+        if not subject or not re.fullmatch(r"\d{5,20}", subject):
+            raise RuntimeError("شناسه حساب ایتا شناسایی نشد؛ ورود را کامل کنید و دوباره تلاش کنید.")
+        return subject
+
+    def verify_bound_identity(self, page):
+        if not self.bound_eitaa_subject or not self.license_client or not self.license_client.enforce:
+            return
+        observed = self.resolve_signed_in_subject(page)
+        expected = str(self.bound_eitaa_subject)
+        if observed != expected:
+            if self.license_id and self.license_client:
+                self.license_client.report_identity_mismatch(self.license_id, observed, expected)
+                self.license_client.account_states[self.account_id] = "identity_mismatch"
+            raise RuntimeError("اکانت ایتا با لایسنس این حساب یکی نیست؛ کلید فعال‌سازی جدید لازم است.")
+
+    def complete_license_bind(self, page):
+        client = self.license_client
+        if client is None or not client.enforce or not self.license_id:
+            return
+        if self.bound_eitaa_subject and client.current_state(self.account_id) == "allowed":
+            self.verify_bound_identity(page)
+            return
+        subject = self.resolve_signed_in_subject(page)
+        if self.bound_eitaa_subject and str(self.bound_eitaa_subject) == subject:
+            return
+        token = None
+        if self.license_token_provider:
+            token = self.license_token_provider()
+        if not token:
+            token = client.consume_pending_token()
+        if not token:
+            raise RuntimeError("توکن لایسنس برای اتصال حساب در دسترس نیست؛ کلید را دوباره فعال کنید.")
+        result = client.bind(token, subject)
+        bound = result.get("bound_eitaa_subject") or subject
+        self.bound_eitaa_subject = bound
+        client.account_states[self.account_id] = "allowed"
+        if self.on_license_bound:
+            self.on_license_bound(bound, result.get("license_id") or self.license_id)
+
+    def begin(self, name, job):
+        self.ensure_license_allowed()
+        with self.mutex:
+            if self.busy:
+                raise ValueError("عملیات دیگری در حال اجراست.")
+            self.busy = True
+            self.phase = name
+            self.stop_event.clear()
+            self.manual_event.clear()
+            self.manual_prompt = None
+        def run():
+            try:
+                job()
+            except Exception as exc:
+                self.log("توقف: " + str(exc))
+            finally:
+                with self.mutex:
+                    self.busy = False
+                    self.phase = "آماده" if not self.state or not self.state.get("paused") else "متوقف"
+                    self.manual_prompt = None
+        threading.Thread(target=run, daemon=True).start()
+
+    def check(self, page, network):
+        if self.stop_event.is_set():
+            raise RuntimeError("توقف توسط کاربر")
+        if network:
+            raise RuntimeError("HTTP 429: محدودیت تعداد درخواست‌ها؛ بدون تلاش مجدد")
+        warning = page.evaluate(WARNING_JS)
+        if warning:
+            raise RuntimeError("هشدار ایتا: " + warning)
+
+    def browser(self, action):
+        # A separate Playwright instance per worker thread.
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            context = p.chromium.launch_persistent_context(
+                user_data_dir=str(self.profile), channel="chrome", headless=False, no_viewport=True,
+                chromium_sandbox=True, args=["--start-maximized", "--window-size=1440,900"],
+            )
+            try:
+                page = context.pages[0] if context.pages else context.new_page()
+                try:
+                    cdp = context.new_cdp_session(page)
+                    win = cdp.send("Browser.getWindowForTarget")
+                    cdp.send("Browser.setWindowBounds", {"windowId": win["windowId"], "bounds": {"windowState": "maximized"}})
+                except Exception:
+                    pass
+                network = []
+                page.on("response", lambda response: network.append(True) if response.status == 429 else None)
+                page.goto("https://web.eitaa.com", wait_until="domcontentloaded", timeout=60000)
+                try:
+                    action(page, network)
+                except Exception as exc:
+                    self.log("خطای مرورگر: " + str(exc))
+                    # Leave the visible browser available briefly for diagnosis, never retry a send.
+                    if not self.stop_event.is_set():
+                        self.log("مرورگر برای بررسی، حداکثر ۱۵ ثانیه باز می‌ماند؛ با توقف می‌توانید آن را ببندید.")
+                        deadline = time.monotonic() + 15
+                        while time.monotonic() < deadline and not self.stop_event.is_set() and not page.is_closed():
+                            page.wait_for_timeout(250)
+                    raise
+            finally:
+                context.close()
+
+    def login(self):
+        def action(page, network):
+            self.log("مرورگر ایتا باز شد. اگر لازم است وارد حساب شوید.")
+            deadline = time.monotonic() + 600
+            while time.monotonic() < deadline:
+                self.check(page, network)
+                if page.locator(TAB).first.is_visible():
+                    self.complete_license_bind(page)
+                    with self.mutex:
+                        self.login_ready = True
+                    self.log("ورود شناسایی شد؛ نشست در پروفایل محلی ذخیره شد.")
+                    return
+                page.wait_for_timeout(500)
+            raise RuntimeError("زمان انتظار ورود پایان یافت.")
+        self.browser(action)
+
+    def inspect_account(self):
+        """Open the signed-in Eitaa window with no send or range work."""
+        def action(page, network):
+            self.log("پنجره حساب باز شد. چیزی ارسال نمی‌شود؛ گفتگوها را خودتان بررسی کنید.")
+            self.log("برای بستن پنجره، «توقف» را در برنامه بزنید یا خود پنجره مرورگر را ببندید.")
+            try:
+                tab = page.locator(TAB + ":visible")
+                deadline = time.monotonic() + 45
+                while time.monotonic() < deadline and tab.count() == 0 and not page.is_closed() and not self.stop_event.is_set():
+                    page.wait_for_timeout(300)
+                    tab = page.locator(TAB + ":visible")
+                if tab.count() == 1 and tab.get_attribute("aria-selected") != "true":
+                    tab.click(timeout=10000)
+                    self.log("تب شخصی باز شد.")
+                with self.mutex:
+                    if tab.count() == 1:
+                        self.login_ready = True
+            except Exception as exc:
+                self.log("صفحه ایتا باز است؛ تب شخصی خودکار فعال نشد: " + str(exc)[:200])
+            while not self.stop_event.is_set():
+                try:
+                    if page.is_closed():
+                        break
+                    page.wait_for_timeout(400)
+                except Exception:
+                    break
+            self.log("مشاهده حساب پایان یافت.")
+        self.browser(action)
+
+    def personal(self, page, network):
+        # The tab is rendered by the signed-in Eitaa client, not the initial HTML.
+        self.log("در انتظار بارگذاری ایتا و تب شخصی… اگر صفحه ورود ظاهر شد، وارد حساب انتخاب‌شده شوید.")
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            self.check(page, network)
+            tab = page.locator(TAB + ":visible")
+            if tab.count() == 1:
+                break
+            if tab.count() > 1:
+                raise RuntimeError("تب شخصی یکتا نیست.")
+            page.wait_for_timeout(300)
+        else:
+            raise RuntimeError("تب شخصی پس از انتظار پیدا نشد. وضعیت ورود یا ساختار ایتا را بررسی کنید.")
+        self.check(page, network)
+        if tab.get_attribute("aria-selected") != "true":
+            tab.click(timeout=20000)
+        page.wait_for_function("""sel => [...document.querySelectorAll(sel)].some(el => el.getAttribute('aria-selected') === 'true' && el.getBoundingClientRect().width > 0)""", arg=TAB, timeout=15000)
+        self.log("تب شخصی فعال است؛ در انتظار بارگذاری گفت‌وگوها…")
+        self.verify_bound_identity(page)
+        chats = page.locator(CHAT_LIST)
+        chats.wait_for(state="visible", timeout=15000)
+        chats.locator(ROWS).first.wait_for(state="attached", timeout=15000)
+        self.check(page, network)
+        return chats
+
+    def ensure_personal_tab(self, page, network, *, wait_list=True):
+        """Re-select personal filter after search or All tab; used during send only."""
+        self.dismiss_eitaa_search(page)
+        self.check(page, network)
+        tab = page.locator(TAB + ":visible")
+        if tab.count() != 1:
+            raise RuntimeError("تب شخصی پیدا نشد؛ فقط فهرست شخصی پشتیبانی می‌شود.")
+        if tab.get_attribute("aria-selected") != "true":
+            tab.click(timeout=20000)
+            page.wait_for_function(
+                """sel => [...document.querySelectorAll(sel)].some(el => el.getAttribute('aria-selected') === 'true' && el.getBoundingClientRect().width > 0)""",
+                arg=TAB,
+                timeout=15000,
+            )
+        chats = page.locator(CHAT_LIST)
+        if wait_list:
+            chats.wait_for(state="visible", timeout=15000)
+            chats.locator(ROWS).first.wait_for(state="attached", timeout=15000)
+        self.check(page, network)
+        return chats
+
+    def discover(self, first=1, last=16):
+        if not (isinstance(first, int) and isinstance(last, int) and
+                1 <= first <= last <= MAX_RANGE_END and last - first + 1 <= MAX_RANGE_SIZE):
+            raise ValueError(f"بازه نامعتبر است؛ حداکثر {MAX_RANGE_SIZE} ردیف در هر مشاهده، تا شماره {MAX_RANGE_END}.")
+        with self.mutex:
+            self.preview = []
+            self.preview_token = None
+            self.preview_source = "personal"
+        def action(page, network):
+            chats = self.personal(page, network)
+            # Read the currently rendered private list only. Freeze an ordered
+            # snapshot before selection; no inferred identities or replacement.
+            scroll = CHAT_LIST_SCROLL_JS
+            rows = LIST_ROWS_JS
+            chats.evaluate(scroll, arg={"mode":"top"})
+            observed = {}
+            anchors = {}
+            previous = set()
+            stride=.55
+            last_verified_offset=None
+            recoveries=0
+            boundary_since = None
+            empty_since = None
+            empty_retries = 0
+            load_grace = 10.0
+            span = max(1, last - first + 1)
+            max_steps = max(800, span * 4)
+            time_limit = max(300.0, span * 0.55)
+            started = time.monotonic()
+
+            def enough_progress():
+                return len(observed) >= first
+
+            def commit_preview(partial_note=None):
+                ordered = sorted(observed.values(), key=lambda row: row["pos"])
+                subset = [{"id": r["id"], "name": r["name"], "rank": i + 1} for i, r in enumerate(ordered)
+                          if first <= i + 1 <= last]
+                if not subset:
+                    raise RuntimeError("شماره آغاز خارج از فهرست قابل مشاهده است.")
+                with self.mutex:
+                    self.preview = subset
+                    self.preview_token = secrets.token_hex(16)
+                    self.login_ready = True
+                self.log(
+                    f"بازه {first} تا {last}: {len(subset)} گیرنده در پیش‌نمایش "
+                    f"({len(observed)} ردیف واجد شرایط جمع‌آوری شد)."
+                )
+                want = last - first + 1
+                if len(subset) < want:
+                    note = partial_note or "بازه کامل پیدا نشد؛ فقط ردیف‌های جمع‌آوری‌شده نمایش داده شد."
+                    self.log(note)
+
+            for step in range(max_steps):
+                self.check(page, network)
+                if time.monotonic()-started>time_limit:
+                    if enough_progress():
+                        commit_preview(
+                            f"مهلت {int(time_limit)} ثانیه تمام شد؛ پیش‌نمایش با {len(observed)} ردیف جمع‌آوری‌شده ساخته شد."
+                        )
+                        return
+                    raise RuntimeError(
+                        f"مهلت دریافت بازه ({int(time_limit)} ثانیه) تمام شد؛ بازه را دوباره امتحان کنید یا کوچک‌تر انتخاب کنید."
+                    )
+                page.wait_for_timeout(350)
+                self.check(page, network)
+                batch = chats.evaluate(rows)
+                if not batch:
+                    if empty_since is None:
+                        empty_since=time.monotonic()
+                        self.log("فهرست در حال رندر است؛ منتظر گفت‌وگوها می‌مانیم…")
+                    grace = load_grace if len(observed) < 30 else (18.0 if len(observed) < 250 else 28.0)
+                    if time.monotonic()-empty_since>=grace:
+                        if enough_progress():
+                            if empty_retries < 2 and last_verified_offset is not None:
+                                empty_retries += 1
+                                self.log("فهرست خالی ماند؛ بازگشت به آخرین موقعیت تأییدشده…")
+                                chats.evaluate(scroll, arg={"mode":"seek", "target": last_verified_offset})
+                                empty_since = None
+                                page.wait_for_timeout(900)
+                                continue
+                            commit_preview(
+                                "فهرست دیگر ردیفی نشان نداد؛ همان ردیف‌های جمع‌آوری‌شده در پیش‌نمایش قرار گرفت."
+                            )
+                            return
+                        raise RuntimeError("ردیف قابل بررسی پس از انتظار در فهرست شخصی پیدا نشد.")
+                    page.wait_for_timeout(500)
+                    continue
+                empty_since=None
+                empty_retries=0
+                current = {row["id"] for row in batch}
+                if len(current) != len(batch):
+                    raise RuntimeError("شناسه تکراری در فهرست رندرشده؛ دوباره فهرست را دریافت کنید.")
+                if previous and not (current & previous):
+                    # A virtual list may briefly render stale or disjoint rows.
+                    # Never append them until a real previously observed anchor
+                    # overlaps again. Re-read, then rewind and reduce the step.
+                    for unused in range(2):
+                        self.check(page,network)
+                        page.wait_for_timeout(500)
+                        batch=chats.evaluate(rows)
+                        current={row["id"] for row in batch}
+                        if len(current)!=len(batch):
+                            raise RuntimeError("شناسه تکراری در فهرست رندرشده.")
+                        if current & previous:break
+                    if not (current & previous):
+                        if last_verified_offset is None or recoveries>=3:
+                            if enough_progress():
+                                commit_preview(
+                                    "پیوستگی فهرست قطع شد؛ پیش‌نمایش با ردیف‌های جمع‌آوری‌شده تا این نقطه ساخته شد."
+                                )
+                                return
+                            raise RuntimeError("پیوستگی فهرست پس از بازخوانی قابل تأیید نیست؛ بازه را دوباره بررسی کنید.")
+                        recoveries+=1
+                        stride=max(.10,stride/2)
+                        self.log("رندر فهرست پیوسته نبود؛ بازگشت به آخرین موقعیت تأییدشده و اسکرول کوتاه‌تر…")
+                        chats.evaluate(scroll,arg={"mode":"seek","target":last_verified_offset})
+                        boundary_since=None
+                        continue
+                count_before=len(observed)
+                for row in batch:
+                    old = anchors.get(row["id"])
+                    if old is not None and abs(old["pos"]-row["pos"])>3:
+                        raise RuntimeError("ترتیب گفت‌وگوها هنگام دریافت تغییر کرد. دوباره پیش‌نمایش بگیرید.")
+                    if old is None:
+                        if any(abs(row["pos"]-other["pos"])<=3 for other in anchors.values()):
+                            raise RuntimeError("ترتیب فهرست تغییر کرد. هیچ گیرنده‌ای انتخاب نشد.")
+                        anchors[row["id"]]=row
+                    if row.get("eligible",True):
+                        observed.setdefault(row["id"],row)
+                if len(observed)>count_before:
+                    recoveries=0
+                measured=chats.evaluate(scroll,arg={"mode":"measure"})
+                last_verified_offset=measured["after"] if measured is not None else None
+                previous=current
+                if len(observed) >= last:
+                    break
+                if step == 0 or step % 12 == 0 or (boundary_since is not None and len(observed)>count_before):
+                    self.log(f"در حال خواندن فهرست شخصی: {len(observed)} ردیف بررسی شد.")
+                # A stationary scroll position is not proof of the end. The
+                # client can asynchronously render/fetch the next visible page.
+                offset=chats.evaluate(scroll,arg={"mode":"advance","stride":stride})
+                moved=offset is not None and offset["after"]>offset["before"]+0.5
+                grew=len(observed)>count_before
+                if moved or grew:
+                    boundary_since=None
+                if not moved:
+                    if boundary_since is None:
+                        boundary_since=time.monotonic()
+                        self.log("انتهای بخش فعلی؛ منتظر بارگذاری ردیف‌های بعدی…")
+                    if time.monotonic()-boundary_since>=load_grace:
+                        self.log("پس از ۱۰ ثانیه انتظار در انتهای بخش، ردیف تازه‌ای ظاهر نشد.")
+                        break
+                    page.wait_for_timeout(500)
+            else:
+                if enough_progress():
+                    commit_preview(
+                        f"پس از {max_steps} گام اسکرول همهٔ بازه پر نشد ({len(observed)} ردیف جمع شد؛ هدف تا {last})؛ "
+                        "پیش‌نمایش جزئی ساخته شد."
+                    )
+                    return
+                raise RuntimeError(
+                    f"پس از {max_steps} گام اسکرول، فقط {len(observed)} ردیف جمع شد (نیاز: تا شماره {last}). "
+                    "بازه را دوباره دریافت کنید، یا «از/تا» را کوچک‌تر کنید."
+                )
+            commit_preview()
+            if len(self.preview) >= last - first + 1:
+                self.log("گیرندگان مورد انتظار را انتخاب کنید.")
+        self.browser(action)
+
+    def previous_statuses(self, content_hash):
+        statuses={}
+        for path in self.data_dir.glob("campaign_*.json"):
+            state=read_json(path)
+            if state.get("fingerprint")!=content_hash:continue
+            for row in state.get("recipients",[]):
+                status=row.get("status")
+                if status in ("sending","unknown"):
+                    statuses[row["id"]]="uncertain"
+                elif status=="submitted" and row["id"] not in statuses:
+                    statuses[row["id"]]="submitted"
+        return statuses
+
+    def previous_blocked(self, content_hash):
+        return set(self.previous_statuses(content_hash))
+
+    def prepare(self, payload):
+        with self.mutex:
+            if self.busy:
+                raise ValueError("عملیات دیگری در حال اجراست.")
+            if self.state and any(r["status"] in ("pending", "sending", "unknown") for r in self.state["recipients"]):
+                raise ValueError("ابتدا عملیات قبلی را کامل یا متوقف و تعیین تکلیف کنید.")
+            if payload.get("preview_token") != self.preview_token or not self.preview_token:
+                raise ValueError("ابتدا پیش‌نمایش گیرندگان را دریافت کنید.")
+            selected=payload.get("ids")
+            imported=self.preview_source=="consent_csv"
+            if (not isinstance(selected,list) or not selected or
+                (not imported and len(selected)>MAX_RECIPIENTS) or
+                any(not isinstance(i,str) for i in selected) or len(set(selected))!=len(selected)):
+                raise ValueError("گیرندگان باید متفاوت و از فهرست معتبر انتخاب شده باشند.")
+            if imported and payload.get("consent_roster_reviewed") is not True:
+                raise ValueError("فهرست رضایت و بررسی دستی هر پیام باید تأیید شود.")
+            if payload.get("reviewed_recipients") is not True:
+                raise ValueError("گیرندگان مورد انتظار و پیام را قبل از شروع بررسی کنید.")
+            allowed = {r["id"]: r for r in self.preview}
+            if any(not isinstance(i, str) or i not in allowed for i in selected):
+                raise ValueError("گیرنده خارج از فهرست پیش‌نمایش است.")
+            # Keep original preview order, not list order after sending.
+            blocked = self.blocked_ids()
+            removed = sum(1 for i in selected if i in blocked)
+            selected = [i for i in selected if i not in blocked]
+            if removed:
+                self.log(f"{removed} گیرنده مسدود از صف حذف شدند.")
+            if not selected:
+                raise ValueError("هیچ گیرندهٔ مجاز برای ارسال نیست (انتخاب‌ها مسدود هستند).")
+            selected_set = set(selected)
+            recipients = sorted((r for r in self.preview if r["id"] in selected_set), key=lambda r: r.get("rank", 0))
+            if imported:
+                for r in recipients:validate_consent(r)
+            text = payload.get("message", "")
+            if not isinstance(text, str) or len(text) > 4000:
+                raise ValueError("حداکثر ۴۰۰۰ کاراکتر وارد کنید.")
+            text = text.strip()
+            selected_path = payload.get("media_path")
+            selected_kind = payload.get("media_type") or "text"
+            if selected_kind not in ("text", *MEDIA_EXTENSIONS):
+                raise ValueError("نوع پیام نامعتبر است.")
+            if selected_path and selected_kind == "text":
+                raise ValueError("ابتدا نوع پیوست را انتخاب کنید.")
+            if selected_kind != "text" and not selected_path and not payload.get("image"):
+                raise ValueError("فایل رسانه را انتخاب کنید.")
+            info = media_info(selected_path, selected_kind) if selected_path else None
+            raw, extension, legacy_hash = check_image(payload.get("image")) if info is None else (None,None,None)
+            media_hash = info["hash"] if info else legacy_hash
+            if not text and media_hash is None:
+                raise ValueError("متن یا فایل پیام را مشخص کنید.")
+            content_hash = fingerprint(text, media_hash)
+            history = self.previous_statuses(content_hash)
+            submitted=[r for r in recipients if history.get(r["id"])=="submitted"]
+            uncertain=[r for r in recipients if history.get(r["id"])=="uncertain"]
+            repeat_id=payload.get("manual_repeat_id")
+            manual_repeat=bool(repeat_id and len(recipients)==1 and len(submitted)==1 and
+                               not uncertain and repeat_id==recipients[0]["id"])
+            if repeat_id and not manual_repeat:
+                raise ValueError("ارسال مجدد فقط برای یک گیرنده با سابقه ثبت‌شده و بررسی دستی مجاز است.")
+            force_repeat=payload.get("force_repeat") is True
+            if uncertain and not force_repeat:
+                raise DuplicateRecipientsError(submitted,uncertain)
+            if submitted and not manual_repeat and not force_repeat:
+                raise DuplicateRecipientsError(submitted,uncertain)
+            cid = datetime.now().strftime("%Y%m%d_%H%M%S_") + secrets.token_hex(4)
+            media_path = None; media_type = "text"; media_name = None
+            if info:
+                media_folder = self.data_dir / ("media_" + cid)
+                media_folder.mkdir()
+                media_path = media_folder / info["name"]
+                copy_media(info,media_path);media_type=info["kind"];media_name=info["name"]
+            elif raw is not None:
+                media_path = self.data_dir / ("media_" + cid + extension)
+                media_path.write_bytes(raw);media_type="image";media_name=media_path.name
+            self.state = {"id":cid, "fingerprint":content_hash, "message":text,
+                          "media_type":media_type, "media_path":str(media_path) if media_path else None,
+                          "media_hash":media_hash, "media_name":media_name,
+                          "source":"consent_csv" if imported else "personal",
+                          "review_required":False,
+                          "manual_repeat":manual_repeat,
+                          "image_path":str(media_path) if media_type=="image" else None,
+                          "image":media_type=="image", "created_at":now(), "paused":False, "pause_reason":None,
+                          "recipients":[dict({k:r[k] for k in ("id","name","rank","consent_status","consent_at","consent_source") if k in r}, status="pending",error=None) for r in recipients]}
+            self.save()
+            self.preview_token = None
+            self.preview=[]
+            if manual_repeat:self.log("ارسال مجدد عمدی برای یک گیرنده ثبت شد.")
+        self.begin("در حال ارسال", self.send)
+
+    def _store_media(self, payload):
+        text = payload.get("message", "")
+        if not isinstance(text, str) or len(text) > 4000:
+            raise ValueError("حداکثر ۴۰۰۰ کاراکتر وارد کنید.")
+        text = text.strip()
+        selected_path = payload.get("media_path")
+        selected_kind = payload.get("media_type") or "text"
+        if selected_kind not in ("text", *MEDIA_EXTENSIONS):
+            raise ValueError("نوع پیام نامعتبر است.")
+        if selected_path and selected_kind == "text":
+            raise ValueError("ابتدا نوع پیوست را انتخاب کنید.")
+        if selected_kind != "text" and not selected_path and not payload.get("image"):
+            raise ValueError("فایل رسانه را انتخاب کنید.")
+        info = media_info(selected_path, selected_kind) if selected_path else None
+        raw, extension, legacy_hash = check_image(payload.get("image")) if info is None else (None, None, None)
+        media_hash = info["hash"] if info else legacy_hash
+        if not text and media_hash is None:
+            raise ValueError("متن یا فایل پیام را مشخص کنید.")
+        return text, info, raw, extension, media_hash
+
+    def prepare_walk(self, payload):
+        with self.mutex:
+            if self.busy:
+                raise ValueError("عملیات دیگری در حال اجراست.")
+            if self.state and any(r["status"] in ("pending", "sending", "unknown") for r in self.state["recipients"]):
+                raise ValueError("ابتدا عملیات قبلی را کامل یا متوقف و تعیین تکلیف کنید.")
+            if payload.get("reviewed_recipients") is not True:
+                raise ValueError("قبل از شروع ارسال به همه پیوی‌ها، پیام را بررسی کنید.")
+            text, info, raw, extension, media_hash = self._store_media(payload)
+            content_hash = fingerprint(text, media_hash)
+            cid = datetime.now().strftime("%Y%m%d_%H%M%S_") + secrets.token_hex(4)
+            media_path = None; media_type = "text"; media_name = None
+            if info:
+                media_folder = self.data_dir / ("media_" + cid)
+                media_folder.mkdir()
+                media_path = media_folder / info["name"]
+                copy_media(info, media_path); media_type = info["kind"]; media_name = info["name"]
+            elif raw is not None:
+                media_path = self.data_dir / ("media_" + cid + extension)
+                media_path.write_bytes(raw); media_type = "image"; media_name = media_path.name
+            self.state = {"id": cid, "fingerprint": content_hash, "message": text,
+                          "media_type": media_type, "media_path": str(media_path) if media_path else None,
+                          "media_hash": media_hash, "media_name": media_name,
+                          "source": "walk_personal", "review_required": False, "manual_repeat": False,
+                          "image_path": str(media_path) if media_type == "image" else None,
+                          "image": media_type == "image", "created_at": now(), "paused": False, "pause_reason": None,
+                          "recipients": [], "walk_skipped": []}
+            self.save()
+            self.preview_token = None
+            self.preview = []
+        self.log("ارسال به همه گفتگوهای شخصی از بالای فهرست تا انتها آغاز شد.")
+        self.begin("ارسال به همه پیوی‌ها", self.send_walk)
+
+    def walk_report_text(self, failed=None, reason=None):
+        people = (self.state or {}).get("recipients") or []
+        submitted = [r for r in people if r.get("status") == "submitted"]
+        last_ok = submitted[-1] if submitted else None
+        problem = failed or next((r for r in people if r.get("status") in ("unknown", "sending")), None)
+        report = {
+            "ok_count": len(submitted),
+            "last_ok_name": (last_ok or {}).get("name"),
+            "last_ok_id": (last_ok or {}).get("id"),
+            "last_ok_rank": (last_ok or {}).get("rank"),
+            "failed_name": (problem or {}).get("name"),
+            "failed_id": (problem or {}).get("id"),
+            "failed_rank": (problem or {}).get("rank"),
+            "reason": str(reason or "")[:400],
+        }
+        self.state["walk_report"] = report
+        lines = [f"گزارش ارسال به پیوی‌ها: {len(submitted)} ارسال موفق."]
+        if last_ok:
+            lines.append(
+                f"آخرین ارسال موفق: {last_ok.get('name')} (شناسه {last_ok.get('id')}"
+                + (f"، ردیف {last_ok.get('rank')}" if last_ok.get("rank") else "")
+                + ")."
+            )
+        else:
+            lines.append("هنوز هیچ پیامی با موفقیت ارسال نشده بود.")
+        if problem:
+            lines.append(
+                f"توقف روی: {problem.get('name')} (شناسه {problem.get('id')}"
+                + (f"، ردیف {problem.get('rank')}" if problem.get("rank") else "")
+                + ")."
+            )
+        if reason:
+            lines.append("علت: " + str(reason)[:300])
+        skipped = (self.state or {}).get("walk_skipped") or []
+        if skipped:
+            names = "، ".join(str(x.get("name") or x.get("id")) for x in skipped[:10])
+            if len(skipped) > 10:
+                names += f" … (+{len(skipped) - 10})"
+            lines.append(f"{len(skipped)} مخاطب ارسال نشد: {names}.")
+        return " ".join(lines)
+
+    def _is_fatal_send_error(self, exc):
+        text = str(exc)
+        return any(marker in text for marker in ("توقف توسط کاربر", "HTTP 429", "هشدار ایتا:"))
+
+    def _record_skip(self, person, exc):
+        detail = str(exc)[:350]
+        with self.mutex:
+            person["status"] = "cancelled"
+            person["error"] = f"ارسال نشد (رد خودکار): {detail}"
+            if self.state.get("source") == "walk_personal":
+                skips = self.state.setdefault("walk_skipped", [])
+                skips.append(
+                    {"id": person.get("id"), "name": person.get("name"), "error": detail[:200]}
+                )
+            self.save()
+        self.log(
+            f"{person.get('name') or person.get('id')}: ارسال نشد؛ رد شد و با مخاطب بعدی ادامه می‌دهیم. "
+            + detail[:180]
+        )
+
+    def _log_skip_summary(self):
+        skipped = [
+            r
+            for r in (self.state or {}).get("recipients", [])
+            if r.get("status") == "cancelled"
+            and str(r.get("error") or "").startswith("ارسال نشد (رد خودکار)")
+        ]
+        if not skipped:
+            return
+        names = "، ".join(r.get("name") or r.get("id") for r in skipped[:12])
+        if len(skipped) > 12:
+            names += f" … (+{len(skipped) - 12})"
+        self.log(f"جمع‌بندی: {len(skipped)} نفر ارسال نشد — {names}")
+
+    def _normalize_after_stop(self):
+        if not self.state:
+            return
+        for person in self.state.get("recipients", []):
+            if person.get("status") == "sending":
+                person["status"] = "pending"
+                person["error"] = "توقف توسط کاربر"
+
+    def request_stop(self):
+        self.stop_event.set()
+        with self.mutex:
+            if not self.state:
+                return
+            self._normalize_after_stop()
+            self.state["paused"] = True
+            self.state["pause_reason"] = "توقف توسط کاربر."
+            self.save()
+        self.log("درخواست توقف ثبت شد؛ پس از بستن مرحلهٔ جاری، «ادامه» یا «لغو باقیمانده» را بزنید.")
+
+    def pause(self, message, failed=None):
+        user_stop = "توقف توسط کاربر" in str(message)
+        with self.mutex:
+            if user_stop:
+                self._normalize_after_stop()
+            self.state["paused"] = True
+            detail = str(message)[:400]
+            if user_stop:
+                detail = "توقف توسط کاربر."
+            elif self.state.get("source") == "walk_personal":
+                detail = self.walk_report_text(failed=failed, reason=message)[:800]
+            self.state["pause_reason"] = detail
+            self.save()
+        self.log("توقف عملیات: " + detail)
+        if self.state.get("source") == "walk_personal":
+            report = self.state.get("walk_report") or {}
+            if report.get("last_ok_name"):
+                self.log(
+                    f"تا اینجا {report.get('ok_count', 0)} نفر ارسال شد؛ "
+                    f"آخرین موفق: {report['last_ok_name']} ({report.get('last_ok_id')})."
+                )
+            else:
+                self.log("تا لحظه توقف هیچ ارسال موفقی ثبت نشده بود.")
+            if report.get("failed_name"):
+                self.log(f"مشکل از مخاطب «{report['failed_name']}» به بعد است.")
+
+    def send(self):
+        send_key = self.send_key
+        if send_key not in ("Enter", "Control+Enter"):
+            raise ValueError("کلید ارسال نامعتبر است.")
+        self.log("کلید ارسال این حساب: " + send_key)
+        def action(page, network):
+            chats = self.personal(page, network)
+            imported=self.state.get("source")=="consent_csv"
+            for person in self.state["recipients"]:
+                if person["status"] in ("submitted", "cancelled"):
+                    continue
+                if person["status"] != "pending":
+                    self.pause("ارسال قبلی نامشخص است. بررسی دستی لازم است.")
+                    return
+                start = time.perf_counter()
+                try:
+                    self.check(page, network)
+                    pid = person["id"]
+                    rank=person.get("rank")
+                    label=f"{person['name']}" + (f" · ردیف {rank}" if rank else "")
+                    chat = self.resolve_chat_row(
+                        page, network, chats, person, search_name=None,
+                    )
+                    if imported:
+                        validate_consent(person)
+                        actual=chat.locator(".peer-title").first.inner_text(timeout=3000)
+                        if norm(actual)!=norm(person["name"]):
+                            raise RuntimeError("نام مخاطب در ایتا با فهرست رضایت یکسان نیست؛ فهرست را بررسی کنید.")
+                    self.deliver_open_chat(page, network, person, send_key, chat, chats=chats)
+                    self.log(f"{person['name']}: ثبت ارسال در رابط کاربری، {time.perf_counter()-start:.2f} ثانیه")
+                except Exception as exc:
+                    if self._is_fatal_send_error(exc):
+                        raise
+                    self._record_skip(person, exc)
+                    chats = self.ensure_personal_tab(page, network, wait_list=False)
+                    continue
+            with self.mutex:
+                self.state["paused"] = False
+                self.state["pause_reason"] = None
+                self.save()
+            self._log_skip_summary()
+            self.log("عملیات به پایان رسید.")
+        try:
+            self.browser(action)
+        except Exception as exc:
+            self.pause(exc)
+
+    def send_walk(self):
+        send_key = self.send_key
+        if send_key not in ("Enter", "Control+Enter"):
+            raise ValueError("کلید ارسال نامعتبر است.")
+        self.log("کلید ارسال این حساب: " + send_key)
+        def action(page, network):
+            self.personal(page, network)
+            history = self.previous_statuses(self.state.get("fingerprint"))
+            skip = {r["id"] for r in self.state["recipients"] if r["status"] in ("submitted", "cancelled")}
+            skip.update(pid for pid, st in history.items() if st in ("submitted", "uncertain"))
+            blocked_now = self.blocked_ids()
+            skip.update(blocked_now)
+            history_skip = len(skip)
+            if history_skip:
+                self.log(f"طبق سابقه و مسدودی، {history_skip} گفتگو رد می‌شود.")
+            if blocked_now:
+                self.log(f"{len(blocked_now)} مخاطب در لیست مسدودی برنامه است.")
+            chats = self.ensure_personal_tab(page, network)
+            chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
+            idle_since = None
+            restarted = False
+            sent_here = 0
+            while True:
+                self.check(page, network)
+                chats = self.ensure_personal_tab(page, network, wait_list=False)
+                batch = chats.evaluate(LIST_ROWS_JS) or []
+                nxt = next((row for row in batch if row.get("eligible") and row["id"] not in skip), None)
+                if nxt:
+                    idle_since = None
+                    restarted = False
+                    person = {"id": nxt["id"], "name": nxt["name"], "rank": sent_here + 1 + len(skip),
+                              "status": "pending", "error": None}
+                    with self.mutex:
+                        existing = next((r for r in self.state["recipients"] if r["id"] == person["id"]), None)
+                        if existing:
+                            if existing["status"] != "pending":
+                                skip.add(person["id"])
+                                continue
+                            person = existing
+                        else:
+                            self.state["recipients"].append(person)
+                            self.save()
+                    start = time.perf_counter()
+                    try:
+                        chat = self.resolve_chat_row(
+                            page, network, chats, person, search_name=None,
+                        )
+                        self.log(f"ارسال به {person['name']} (شناسه {person['id']})…")
+                        self.deliver_open_chat(page, network, person, send_key, chat, chats=chats)
+                        skip.add(person["id"])
+                        sent_here += 1
+                        with self.mutex:
+                            self.walk_report_text()
+                            self.save()
+                        self.log(
+                            f"{person['name']}: ارسال شد ({sent_here} نفر تا اینجا). "
+                            f"آخرین موفق: {person['name']} · شناسه {person['id']}."
+                        )
+                    except Exception as exc:
+                        if self._is_fatal_send_error(exc):
+                            raise
+                        self._record_skip(person, exc)
+                        skip.add(person["id"])
+                        chats = self.ensure_personal_tab(page, network, wait_list=False)
+                        continue
+                    page.wait_for_timeout(180)
+                    continue
+                offset = chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "advance", "stride": 0.55})
+                moved = offset is not None and offset["after"] > offset["before"] + 0.5
+                if moved:
+                    idle_since = None
+                    page.wait_for_timeout(280)
+                    continue
+                if idle_since is None:
+                    idle_since = time.monotonic()
+                    self.log("انتهای بخش فعلی فهرست؛ منتظر ردیف تازه یا پایان…")
+                if time.monotonic() - idle_since < 8:
+                    page.wait_for_timeout(500)
+                    continue
+                if not restarted:
+                    restarted = True
+                    idle_since = None
+                    self.log("یک‌بار از بالای فهرست شخصی دوباره می‌گردیم تا مورد جامانده نماند.")
+                    chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
+                    page.wait_for_timeout(400)
+                    continue
+                break
+            with self.mutex:
+                self.state["paused"] = False
+                self.state["pause_reason"] = None
+                summary = self.walk_report_text()
+                self.save()
+            self.log(f"ارسال به همه پیوی‌های قابل مشاهده تمام شد. در این اجرا {sent_here} پیام ارسال شد.")
+            self.log(summary)
+            self._log_skip_summary()
+        try:
+            self.browser(action)
+        except Exception as exc:
+            self.pause(exc)
+
+    def _nudge_chat_list(self, page, chats, exclude_id):
+        """Open another chat briefly so the next click on the target can stick."""
+        rows = chats.evaluate(LIST_ROWS_JS) or []
+        other = next((row for row in rows if row.get("eligible") and row.get("id") != exclude_id), None)
+        if not other:
+            return
+        loc = chats.locator(f'a.chatlist-chat[data-peer-id="{other["id"]}"]')
+        if loc.count() < 1:
+            return
+        try:
+            loc.first.click(timeout=2000, force=True)
+            page.wait_for_timeout(220)
+        except Exception:
+            pass
+
+    def ensure_chat_editor(self, page, network, person, chat, chats=None):
+        pid = person["id"]
+        selector = f'div.input-message-input[role="textbox"][data-peer-id="{pid}"]:not(.input-field-input-fake)'
+        last_error = "کادر پیام دیده نشد."
+        current_chat = chat
+        for attempt in range(4):
+            self.check(page, network)
+            self.close_media_dialog(page)
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            page.wait_for_timeout(60 if attempt else 0)
+            try:
+                current_chat.click(timeout=3500, force=True)
+            except Exception:
+                try:
+                    current_chat.evaluate("el => el.click()")
+                except Exception as exc:
+                    last_error = str(exc)
+            wait_ms = 7000 if attempt >= 2 else 5000
+            editor = page.locator(selector)
+            try:
+                editor.wait_for(state="visible", timeout=wait_ms)
+                if editor.count() == 1:
+                    return editor
+                last_error = "کادر واقعی پیام یکتا نیست."
+            except Exception as exc:
+                last_error = str(exc)
+            if attempt == 1 and chats is not None:
+                self.log(f"{person.get('name')}: گفتگو باز نشد؛ یک گفتگوی دیگر باز می‌شود و دوباره تلاش می‌شود…")
+                self._nudge_chat_list(page, chats, pid)
+            if attempt >= 2 and chats is not None:
+                current_chat = self.resolve_chat_row(page, network, chats, person, search_name=None)
+            elif attempt >= 2:
+                current_chat = page.locator(f'a.chatlist-chat[data-peer-id="{pid}"]').first
+        raise RuntimeError(f"گفتگو باز نشد؛ کادر پیام برای شناسه {pid} آماده نشد. {last_error[:200]}")
+
+    def deliver_open_chat(self, page, network, person, send_key, chat, chats=None):
+        pid = person["id"]
+        editor = self.ensure_chat_editor(page, network, person, chat, chats)
+        self.enforce_send_policy(page, network, person)
+        draft = norm(editor.inner_text(timeout=3000))
+        if draft:
+            self.write_editor(page, editor, "", network)
+            self.log(f"{person['name']}: پیش‌نویس قبلی پاک شد.")
+        with self.mutex:
+            person["status"] = "sending"
+            person["attempted_at"] = now()
+            self.save()
+        if attachment_path(self.state):
+            self.auto_media(page, network, person, editor, send_key)
+            self.dismiss_compose_menus(page)
+        elif self.state.get("review_required"):
+            self.guided_text(page, network, person, editor)
+        else:
+            self.write_editor(page, editor, self.state["message"], network)
+            self.check(page, network)
+            how = self.submit_composer_text(page, editor, send_key, network)
+            self.log("ارسال متن: " + ("دکمه ارسال" if how != "key" else "کلید " + send_key))
+        with self.mutex:
+            person["status"] = "submitted"
+            person["submitted_at"] = now()
+            person["error"] = None
+            self.save()
+
+    def _fail_person(self, page, network, person, exc):
+        with self.mutex:
+            person["status"] = "pending"
+            person["error"] = str(exc)[:400]
+        self.pause(exc, failed=person)
+        self.log(
+            f"{person.get('name') or person.get('id')}: ارسال نشد (ثبت خودکار). "
+            "برای همان پیام «ادامه پس از رفع مشکل»؛ برای پیام تازه «لغو باقیمانده»."
+        )
+        if not self.stop_event.is_set() and not page.is_closed():
+            self.log("مرورگر برای بررسی، حداکثر ۱۵ ثانیه باز می‌ماند؛ برای بستن، توقف را بزنید.")
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not self.stop_event.is_set() and not page.is_closed():
+                page.wait_for_timeout(250)
+
+    def dismiss_eitaa_search(self, page):
+        """Close search only when its panel is actually visible — never during normal personal browse."""
+        try:
+            panel = page.locator(".search-super:visible, #search-container .search-super:visible, .search-super-content:visible")
+            if panel.count() == 0:
+                return
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(280)
+        except Exception:
+            pass
+
+    def locate_via_search(self, page, peer_id, name, network):
+        """Open Eitaa global search and select the saved peer id. Send-path only."""
+        self.check(page, network)
+        query = norm(name)
+        if not query:
+            raise RuntimeError("نام گیرنده برای جست‌وجو موجود نیست.")
+        try:
+            js_text = page.evaluate(
+                """(pid) => {
+                    try {
+                        if (typeof appPeersManager !== 'undefined' && appPeersManager.getPeerSearchText)
+                            return appPeersManager.getPeerSearchText(Number(pid));
+                    } catch (e) {}
+                    return null;
+                }""",
+                peer_id,
+            )
+            if js_text:
+                query = norm(str(js_text)) or query
+        except Exception:
+            pass
+        self.log(f"جست‌وجو در ایتا: «{query[:80]}» (شناسه {peer_id})…")
+        self.dismiss_eitaa_search(page)
+        toggle = page.locator(MAIN_SEARCH_TOGGLE + ":visible")
+        if toggle.count() == 0:
+            raise RuntimeError("کادر جست‌وجوی ایتا در صفحه پیدا نشد.")
+        toggle.first.click(timeout=8000)
+        page.wait_for_timeout(450)
+        picked = False
+        for tab in page.locator(".search-super-tabs > div, .search-group-tab, .search-group__tab").all()[:10]:
+            try:
+                text = norm(tab.inner_text(timeout=500))
+            except Exception:
+                continue
+            if not text or re.search(r"^همه$|^all$|پیام|message|کانال|channel|گروه|group|ربات|bot", text, re.I):
+                continue
+            if re.search(r"شخصی|گفتگو|گفت|گپ|چت|\bchat\b|\bprivate\b", text, re.I):
+                tab.click(timeout=3000)
+                page.wait_for_timeout(350)
+                picked = True
+                break
+        if not picked:
+            self.log("در جست‌وجو تب «همه» انتخاب نشد؛ فقط نتایج گفتگوی شخصی بررسی می‌شود.")
+        search_input = page.locator(SEARCH_INPUT).first
+        search_input.wait_for(state="visible", timeout=10000)
+        search_input.click(timeout=4000)
+        search_input.fill("", timeout=3000)
+        search_input.fill(query, timeout=5000)
+        page.wait_for_timeout(700)
+        target = page.locator(
+            f'.search-super a.chatlist-chat[data-peer-id="{peer_id}"], '
+            f'a.chatlist-chat[data-peer-id="{peer_id}"]'
+        )
+        deadline = time.monotonic() + 22
+        while time.monotonic() < deadline:
+            self.check(page, network)
+            count = target.count()
+            if count == 1:
+                self.log("گیرنده در جست‌وجو دیده شد؛ بازگشت به تب شخصی…")
+                self.dismiss_eitaa_search(page)
+                chats = self.ensure_personal_tab(page, network)
+                personal_row = chats.locator(f'a.chatlist-chat[data-peer-id="{peer_id}"]')
+                if personal_row.count() == 1:
+                    return personal_row.first
+                return self.locate_saved_chat(page, peer_id, network, search_name=None)
+            if count > 1:
+                raise RuntimeError("جست‌وجو بیش از یک گفت‌وگو با این شناسه نشان داد.")
+            page.wait_for_timeout(250)
+        raise RuntimeError("جست‌وجوی ایتا گفت‌وگوی موردنظر را نشان نداد.")
+
+    def resolve_chat_row(self, page, network, chats, person, search_name=None):
+        """Same chat resolution for range-send and walk: visible row first, then scroll in list."""
+        peer_id = person["id"]
+        if not re.fullmatch(r"\d+", str(peer_id)):
+            raise RuntimeError("شناسه ذخیره‌شده نامعتبر است.")
+        label = person.get("name") or str(peer_id)
+        if chats is not None:
+            scoped = chats.locator(f'a.chatlist-chat[data-peer-id="{peer_id}"]')
+            count = scoped.count()
+            if count >= 1:
+                row = scoped.first
+                try:
+                    row.scroll_into_view_if_needed(timeout=2500)
+                except Exception:
+                    pass
+                if count > 1:
+                    self.log(f"چند ردیف برای {label} در فهرست دیده شد؛ اولین ردیف قابل مشاهده انتخاب شد.")
+                return row
+        return self.locate_saved_chat(page, peer_id, network, label=label, search_name=search_name)
+
+    def locate_saved_chat(self, page, peer_id, network, label=None, search_name=None):
+        """Find the saved ID without bouncing the chat list to the top."""
+        if not re.fullmatch(r"\d+", str(peer_id)):
+            raise RuntimeError("شناسه ذخیره‌شده نامعتبر است.")
+        target = page.locator(f'a.chatlist-chat[data-peer-id="{peer_id}"]')
+        self.check(page, network)
+        if target.count() >= 1:
+            return target.first
+        chats = page.locator(CHAT_LIST)
+        who = label or str(peer_id)
+        self.log(f"جست‌وجوی آرام در فهرست برای {who}…")
+        scroll_deadline = time.monotonic() + 12
+        stuck_since = None
+        while time.monotonic() < scroll_deadline:
+            self.check(page, network)
+            if target.count() >= 1:
+                return target.first
+            offset = chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "advance", "stride": 0.7}) if chats.count() else None
+            page.wait_for_timeout(160)
+            moved = offset is not None and offset["after"] > offset["before"] + 0.5
+            if moved:
+                stuck_since = None
+            else:
+                if stuck_since is None:
+                    stuck_since = time.monotonic()
+                elif time.monotonic() - stuck_since >= 3:
+                    break
+        if target.count() >= 1:
+            return target.first
+        if search_name:
+            self.log("در فهرست دیده نشد؛ جست‌وجوی سراسری ایتا…")
+            try:
+                return self.locate_via_search(page, peer_id, search_name, network)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"شناسه {peer_id} ({who}) نه در فهرست و نه در جست‌وجو پیدا نشد: {exc}"
+                ) from exc
+        raise RuntimeError(
+            f"شناسه {peer_id} ({who}) در فهرست پیدا نشد. "
+            "«دریافت بازه» را دوباره بزنید یا نام گیرنده را در پیش‌نمایش بررسی کنید."
+        )
+
+    def _editor_text_matches(self, actual_raw, desired_raw):
+        actual = norm(actual_raw)
+        desired = norm(desired_raw)
+        if not desired:
+            return not actual
+        if actual == desired:
+            return True
+        if len(desired) < 120:
+            return False
+        collapse = lambda s: re.sub(r"\s+", " ", s).strip()
+        if collapse(actual) == collapse(desired):
+            return True
+        return len(actual) >= int(len(desired) * 0.88) and actual[:160] == desired[:160]
+
+    def write_editor(self, page, editor, value, network):
+        """Put full text into Eitaa's contenteditable (long messages and emoji need insertText)."""
+        if editor.count() != 1:
+            raise RuntimeError("کادر واقعی همان گیرنده یکتا نیست؛ هیچ پیام جدیدی ارسال نشد.")
+        peer_id = editor.get_attribute("data-peer-id") or ""
+        last_error = "کادر واقعی پیام به مقدار موردنظر نرسید."
+        fill_timeout = min(15000, 5000 + len(value) // 8)
+        verify_deadline = min(12.0, 3.0 + len(value) / 280)
+        for attempt in range(3):
+            self.check(page, network)
+            if editor.count() != 1:
+                raise RuntimeError("کادر گیرنده تغییر کرد؛ هیچ پیام جدیدی ارسال نشد.")
+            try:
+                editor.click(timeout=2000, force=True)
+            except Exception:
+                pass
+            inserted = page.evaluate(
+                """(args) => {
+                    const pid = args.pid;
+                    const value = args.value;
+                    let el = null;
+                    if (pid) {
+                        el = document.querySelector(
+                            'div.input-message-input[role="textbox"][data-peer-id="' + pid + '"]:not(.input-field-input-fake)'
+                        );
+                    }
+                    if (!el) {
+                        el = document.querySelector(
+                            '.chat-input .input-message-input[role="textbox"]:not(.input-field-input-fake)'
+                        );
+                    }
+                    if (!el) return {ok: false, error: 'no-editor'};
+                    el.focus();
+                    el.innerHTML = '';
+                    try {
+                        document.execCommand('selectAll', false, null);
+                        document.execCommand('insertText', false, value);
+                    } catch (e) {
+                        el.textContent = value;
+                    }
+                    el.dispatchEvent(new InputEvent('input', {bubbles: true, data: value, inputType: 'insertText'}));
+                    el.dispatchEvent(new Event('change', {bubbles: true}));
+                    const text = el.innerText || el.textContent || '';
+                    return {ok: true, len: text.length};
+                }""",
+                {"value": value, "pid": peer_id},
+            )
+            if not inserted or not inserted.get("ok"):
+                try:
+                    editor.fill(value, timeout=fill_timeout)
+                except Exception as exc:
+                    last_error = str(exc)
+                    continue
+            deadline = time.monotonic() + verify_deadline
+            while time.monotonic() < deadline:
+                self.check(page, network)
+                try:
+                    if self._editor_text_matches(editor.inner_text(timeout=2000), value):
+                        return
+                except Exception as exc:
+                    last_error = str(exc)
+                page.wait_for_timeout(120)
+        raise RuntimeError("آماده‌سازی کادر پیام ناموفق بود؛ بدون ارسال متوقف شد: " + last_error[:250])
+
+    def click_composer_send(self, page, editor, send_key):
+        try:
+            editor.click(timeout=1500, force=True)
+        except Exception:
+            pass
+        box = page.evaluate("""() => {
+            const vis = (el) => {
+                const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                return r.width > 8 && r.height > 8 && s.display !== 'none' && s.visibility !== 'hidden';
+            };
+            const root = document.querySelector('.chat-input')
+                || document.querySelector('.new-message-wrapper')
+                || document.querySelector('.middle-column-footer');
+            if (!root) return null;
+            const btns = [...root.querySelectorAll('button.btn-send, button.send, .btn-circle.btn-send')]
+                .filter(b => vis(b) && !b.classList.contains('edit'));
+            const btn = btns.find(b => !b.disabled) || btns[btns.length - 1];
+            if (!btn || btn.disabled) return null;
+            const r = btn.getBoundingClientRect();
+            return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+        }""")
+        if box:
+            page.mouse.click(box["x"], box["y"])
+            return "mouse"
+        send = page.locator(
+            ".chat-input button.btn-send:not(.edit), "
+            ".new-message-wrapper button.btn-send:not(.edit), "
+            ".middle-column-footer button.btn-send:not(.edit)"
+        )
+        if send.count():
+            send.last.click(timeout=2000, force=True)
+            return "click"
+        editor.press(send_key)
+        return "key"
+
+    def wait_submit(self, page, editor, network, timeout=6, before=None):
+        deadline = time.monotonic() + max(6, timeout)
+        while time.monotonic() < deadline:
+            self.check(page, network)
+            cleared = editor.count() == 1 and not norm(editor.inner_text(timeout=1000))
+            if cleared:
+                if before is not None:
+                    snap = self.outgoing_snapshot(page)
+                    newer = (snap.get("n", 0) > (before or {}).get("n", 0)) or (
+                        snap.get("mid") and snap.get("mid") != (before or {}).get("mid")
+                    )
+                    if newer:
+                        return
+                else:
+                    page.wait_for_timeout(500)
+                    self.check(page, network)
+                    if editor.count() == 1 and not norm(editor.inner_text(timeout=1000)):
+                        return
+            page.wait_for_timeout(100)
+        raise RuntimeError("پیام در گفتگو دیده نشد؛ احتمالاً فقط پیش‌نویس مانده است.")
+
+    def submit_composer_text(self, page, editor, send_key, network):
+        before = self.outgoing_snapshot(page)
+        last = None
+        for attempt in range(3):
+            self.check(page, network)
+            try:
+                how = self.click_composer_send(page, editor, send_key)
+                wait_for = min(20, max(10, 8 + len((self.state or {}).get("message") or "") // 200))
+                self.wait_submit(page, editor, network, timeout=wait_for, before=before)
+                return how
+            except Exception as exc:
+                last = exc
+                if attempt < 2 and editor.count() == 1:
+                    try:
+                        if norm(editor.inner_text(timeout=800)):
+                            page.wait_for_timeout(280)
+                            continue
+                    except Exception:
+                        pass
+                break
+        raise RuntimeError(str(last)[:300] if last else "ارسال متن ناموفق بود.")
+
+    def outgoing_snapshot(self, page):
+        try:
+            return page.evaluate("""() => {
+                const vis = (el) => {
+                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                    return r.width > 4 && r.height > 4 && s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                const bubbles = [...document.querySelectorAll('.bubble[data-mid], .bubble')].filter(vis);
+                const out = bubbles.filter(b =>
+                    b.classList.contains('is-out') || b.classList.contains('out') ||
+                    b.classList.contains('own') || b.classList.contains('from-me')
+                );
+                const last = out[out.length - 1];
+                return {
+                    n: out.length,
+                    mid: last ? (last.getAttribute('data-mid') || '') : '',
+                    hasMedia: !!(last && last.querySelector('.attachment, .media-photo, .media-video, img, video, .document, audio'))
+                };
+            }""") or {"n": 0, "mid": "", "hasMedia": False}
+        except Exception:
+            return {"n": 0, "mid": "", "hasMedia": False}
+
+    def media_preview_state(self, page):
+        try:
+            return page.evaluate("""() => {
+                const vis = (el) => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                    return r.width > 8 && r.height > 8 && s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity) !== 0;
+                };
+                const captionBar = document.querySelector('.popup-input-container');
+                const popups = [...document.querySelectorAll('.popup, .popup-send-photo, .popup-new-media, .popup-send-media')]
+                    .filter(el => vis(el));
+                const popup = popups[popups.length - 1] || null;
+                const popupHasMedia = !!(popup && popup.querySelector('img, video, canvas, .media, .photo, .document, .preview, audio'));
+                const composer = document.querySelector('.chat-input, .new-message-wrapper, .middle-column-footer');
+                const draft = !!(composer && [...composer.querySelectorAll('img, video, .document, .media, .attachment, .grouped-item, audio')]
+                    .some(el => vis(el) && !el.closest('.btn-icon, .avatar')));
+                return {popup: !!(vis(captionBar) || (popup && (popupHasMedia || popups.length))), draft};
+            }""") or {"popup": False, "draft": False}
+        except Exception:
+            return {"popup": False, "draft": False}
+
+    def close_media_dialog(self, page):
+        for _ in range(2):
+            state = self.media_preview_state(page)
+            if not state.get("popup"):
+                return
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            page.wait_for_timeout(60)
+
+    def dismiss_compose_menus(self, page):
+        """Close caption popup, attach tooltip, or other overlays before a new attach."""
+        self.close_media_dialog(page)
+        for _ in range(3):
+            open_items = page.evaluate("""() => {
+                const vis = (el) => {
+                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                    return r.width > 4 && r.height > 4 && s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                return [...document.querySelectorAll('.btn-menu-item, .menu-item, [role="menuitem"]')].some(vis);
+            }""")
+            if not open_items:
+                break
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            page.wait_for_timeout(90)
+
+    def wait_media_preview(self, page, network, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.check(page, network)
+            state = self.media_preview_state(page)
+            if state.get("popup") or state.get("draft"):
+                return state
+            page.wait_for_timeout(70)
+        return {"popup": False, "draft": False}
+
+    def wait_media_sent(self, page, editor, network, before, timeout=20):
+        deadline = time.monotonic() + max(8, timeout)
+        while time.monotonic() < deadline:
+            self.check(page, network)
+            now_snap = self.outgoing_snapshot(page)
+            preview = self.media_preview_state(page)
+            new_msg = (now_snap.get("n", 0) > (before or {}).get("n", 0)) or (
+                now_snap.get("mid") and now_snap.get("mid") != (before or {}).get("mid")
+            )
+            if new_msg and not preview.get("popup"):
+                return
+            page.wait_for_timeout(80)
+        raise RuntimeError(
+            "ارسال فایل در گفت‌وگو دیده نشد (پیش‌نمایش بسته نشد یا پیام خروجی جدید نیامد). وضعیت ارسال‌شده ثبت نشد."
+        )
+
+    def file_inputs_for_kind(self, page, kind, suffix):
+        rows = page.evaluate("""() => [...document.querySelectorAll('input[type="file"]')].map((el, i) => ({
+            i, accept: el.accept || '', disabled: !!el.disabled
+        }))""")
+        matches = []
+        others = []
+        for row in rows or []:
+            if row.get("disabled"):
+                continue
+            accept = row.get("accept") or ""
+            if chooser_accepts(accept, kind, suffix):
+                matches.append(row["i"])
+            else:
+                others.append(row["i"])
+        return matches, others
+
+    def attach_via_input(self, page, path, kind):
+        suffix = path.suffix.lower()
+        matches, others = self.file_inputs_for_kind(page, kind, suffix)
+        generic = []
+        for row in (page.evaluate("""() => [...document.querySelectorAll('input[type="file"]')].map((el, i) => ({
+            i, accept: (el.accept || '').toLowerCase(), disabled: !!el.disabled
+        }))""") or []):
+            if row.get("disabled"):
+                continue
+            accept = row.get("accept") or ""
+            if not accept or "*/*" in accept:
+                generic.append(row["i"])
+        order = list(dict.fromkeys(matches + generic))[:3]
+        last = None
+        for idx in order:
+            loc = page.locator('input[type="file"]').nth(idx)
+            try:
+                loc.set_input_files(str(path), timeout=5000)
+                self.log("فایل روی ورودی پنهان ایتا قرار گرفت.")
+                return True
+            except Exception as exc:
+                last = exc
+        if last:
+            self.log("ورودی فایل آماده نبود: " + str(last)[:160])
+        return False
+
+    def trigger_attach(self, page, kind):
+        """Open Eitaa's attach menu without clicking overflow/hidden items."""
+        photo = kind == "image"
+        return page.evaluate("""(photo) => {
+            const root = document.querySelector('.chat-input')
+                || document.querySelector('.new-message-wrapper')
+                || document.querySelector('.middle-column-footer')
+                || document.querySelector('.chat-input-main-wrapper')
+                || document.body;
+            const visible = (el) => {
+                const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                return r.width > 2 && r.height > 2 && s.display !== 'none' && s.visibility !== 'hidden';
+            };
+            const menuOpen = [...document.querySelectorAll('.btn-menu-item, .menu-item, [role="menuitem"]')]
+                .some(el => visible(el));
+            if (menuOpen) return {menu: true, photo, alreadyOpen: true};
+            const selectors = [
+                '.btn-icon.tgico-attach', '.tgico-attach', '.attach-file',
+                'button.attach-file', '.btn-attach'
+            ];
+            for (const sel of selectors) {
+                for (const el of root.querySelectorAll(sel)) {
+                    if (!visible(el)) continue;
+                    if ((el.className || '').includes('overflow')) continue;
+                    el.click();
+                    return {menu: true, photo};
+                }
+            }
+            const labeled = [...root.querySelectorAll('button, .btn-icon')].find(el => {
+                if (!visible(el)) return false;
+                const t = ((el.getAttribute('aria-label') || '') + (el.title || '')).toLowerCase();
+                return /attach|پیوست|فایل|clip/.test(t);
+            });
+            if (labeled) { labeled.click(); return {menu: true, photo}; }
+            return {error: 'no-attach'};
+        }""", photo)
+
+    def pick_attach_menu(self, page, kind):
+        """Click «عکس یا ویدیو» in the paperclip tooltip (Eitaa uses class rp-overflow on that row)."""
+        wanted = "file" if kind == "audio" else "media"
+        label = "سند" if wanted == "file" else "عکس یا ویدیو"
+        deadline = time.monotonic() + 6
+        picked = None
+        media_loc = page.locator(".btn-menu-item.rp-overflow, .btn-menu-item").filter(has_text="عکس یا ویدیو")
+        doc_loc = page.locator(".btn-menu-item").filter(has_text="سند")
+        while time.monotonic() < deadline:
+            picked = page.evaluate("""(wanted) => {
+                const vis = (el) => {
+                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                    return r.width > 2 && r.height > 2 && s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                const items = [...document.querySelectorAll('.btn-menu-item, .menu-item, [role="menuitem"]')].filter(vis);
+                const score = (el) => {
+                    const icon = (el.querySelector('[data-icon]') || {}).getAttribute?.('data-icon') || '';
+                    const text = (el.querySelector('.btn-menu-item-text, .i18n') || el).innerText || '';
+                    const t = (text + ' ' + icon + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.className || '')).trim();
+                    if (wanted === 'media') {
+                        if (icon === 'image' || /عکس یا ویدیو|تصویر یا ویدیو/.test(t)) return 8;
+                        if (el.classList.contains('rp-overflow') && /عکس|ویدیو/.test(t)) return 7;
+                        if (/عکس|تصویر|ویدیو|ویدئو|photo|video/.test(t) && !/سند|document/.test(t)) return 4;
+                        return 0;
+                    }
+                    if (icon === 'document' || /سند/.test(t)) return 5;
+                    return 0;
+                };
+                let best = null, bestScore = 0;
+                for (const el of items) {
+                    const s = score(el);
+                    if (s > bestScore) { best = el; bestScore = s; }
+                }
+                if (!best) return {error: 'no-item', n: items.length};
+                best.click();
+                return {ok: true, text: (best.innerText || '').slice(0, 40)};
+            }""", wanted)
+            if picked and picked.get("ok"):
+                break
+            try:
+                loc = media_loc if wanted == "media" else doc_loc
+                if loc.count():
+                    loc.first.click(timeout=1200, force=True)
+                    picked = {"ok": True, "text": label}
+                    break
+            except Exception:
+                pass
+            page.wait_for_timeout(100)
+        if not picked or not picked.get("ok"):
+            raise RuntimeError("در تولتیپ گیره، گزینه «" + label + "» پیدا نشد.")
+        self.log("در تولتیپ گیره، «" + label + "» انتخاب شد: " + str(picked.get("text") or label).replace("\n", " "))
+
+    def confirm_media_popup(self, page, kind):
+        if kind != "audio":
+            return
+        as_file = page.get_by_text("ارسال به صورت فایل", exact=False)
+        if as_file.count():
+            try:
+                as_file.first.click(timeout=1200)
+            except Exception:
+                pass
+
+    def fill_popup_caption(self, page, text):
+        caption = norm(text)
+        if not caption:
+            return
+        loc = page.locator(
+            '.popup-input-container .input-message-input[role="textbox"]:not(.input-field-input-fake)'
+        )
+        if loc.count() == 0:
+            loc = page.locator('.popup-input-inputs .input-message-input[contenteditable="true"]:not(.input-field-input-fake)')
+        if loc.count() == 0:
+            self.log("کادر توضیحات دیالوگ پیدا نشد.")
+            return
+        box = loc.first
+        try:
+            box.click(timeout=400, force=True)
+        except Exception:
+            pass
+        filled = page.evaluate(
+            """(value) => {
+                const el = document.querySelector('.popup-input-container .input-message-input[role="textbox"]:not(.input-field-input-fake)')
+                    || document.querySelector('.popup-input-inputs .input-message-input[contenteditable="true"]:not(.input-field-input-fake)');
+                if (!el) return {ok: false};
+                el.focus();
+                el.innerHTML = '';
+                try { document.execCommand('selectAll', false, null); document.execCommand('insertText', false, value); }
+                catch (e) { el.textContent = value; }
+                el.dispatchEvent(new InputEvent('input', {bubbles: true, data: value, inputType: 'insertText'}));
+                el.dispatchEvent(new Event('change', {bubbles: true}));
+                return {ok: true, text: (el.innerText || '').slice(0, 80)};
+            }""",
+            caption,
+        )
+        if filled and filled.get("ok"):
+            self.log("کپشن در دیالوگ نوشته شد.")
+        else:
+            try:
+                box.fill(caption, timeout=4000)
+                self.log("کپشن با fill در دیالوگ نوشته شد.")
+            except Exception as exc:
+                self.log("نوشتن کپشن ناموفق بود: " + str(exc)[:120])
+
+    def click_popup_send(self, page, send_key, editor, network, timeout=2.5):
+        deadline = time.monotonic() + min(3, max(1.2, timeout))
+        while time.monotonic() < deadline:
+            self.check(page, network)
+            box = page.evaluate("""() => {
+                const vis = (el) => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                    return r.width > 8 && r.height > 8 && s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                const bar = document.querySelector('.popup-input-container');
+                if (!bar || !vis(bar)) return null;
+                const btn = bar.querySelector('button.btn-primary.btn-color-primary')
+                    || [...bar.querySelectorAll('button.btn-primary, button')].find(b =>
+                        /ارسال|send/i.test((b.innerText || '') + (b.getAttribute('aria-label') || '')));
+                if (!btn || !vis(btn) || btn.disabled) return null;
+                const r = btn.getBoundingClientRect();
+                return {x: r.x + r.width / 2, y: r.y + r.height / 2, text: (btn.innerText || 'ارسال').slice(0, 20)};
+            }""")
+            if box:
+                page.mouse.click(box["x"], box["y"])
+                self.log("ارسال پیش‌نمایش فایل زده شد: " + str(box.get("text") or "ارسال"))
+                return "popup"
+            preview = self.media_preview_state(page)
+            if preview.get("draft") and not preview.get("popup"):
+                editor.press(send_key)
+                self.log("فایل در کادر پیام بود؛ ارسال کادر زده شد.")
+                return "draft"
+            page.wait_for_timeout(50)
+        raise RuntimeError("پیش‌نمایش فایل آماده نشد یا دکمه ارسال داخل آن پیدا نشد.")
+
+    def media_snapshot(self, path, kind):
+        """Reuse size/hash after the first full read so each recipient does not re-hash the file."""
+        path = Path(path)
+        size = path.stat().st_size
+        stored = self.state.get("media_hash")
+        cache = getattr(self, "_media_cache", None) or {}
+        if cache.get("path") == str(path) and cache.get("size") == size and cache.get("hash") == stored:
+            return {"path": path, "size": size, "hash": stored, "kind": kind, "suffix": path.suffix.lower(), "name": path.name}
+        info = media_info(path, kind)
+        if stored and info["hash"] != stored:
+            raise RuntimeError("محتوای فایل ذخیره‌شده تغییر کرده است.")
+        self._media_cache = {"path": str(path), "size": size, "hash": info["hash"]}
+        return info
+
+    def auto_media(self, page, network, person, editor, send_key):
+        self.check(page, network)
+        path = Path(attachment_path(self.state))
+        kind = attachment_kind(self.state)
+        if not kind or not path.is_file():
+            raise RuntimeError("فایل رسانه ذخیره‌شده پیدا نشد.")
+        info = self.media_snapshot(path, kind)
+        kind_label = MEDIA_LABELS[kind]
+        self.log(f"{person['name']}: در حال پیوست و ارسال {kind_label}…")
+        self.dismiss_compose_menus(page)
+        page.wait_for_timeout(120)
+        before = self.outgoing_snapshot(page)
+        preview = {"popup": False, "draft": False}
+        errors = []
+
+        def preview_ready(state):
+            return bool(state.get("popup") or state.get("draft"))
+
+        def open_document_chooser():
+            step = "سند" if kind == "audio" else "عکس یا ویدیو"
+            self.dismiss_compose_menus(page)
+            page.wait_for_timeout(100)
+            self.log("گیره پیوست → " + step + "…")
+            with page.expect_file_chooser(timeout=9000) as fc_info:
+                result = self.trigger_attach(page, kind)
+                if result.get("error"):
+                    raise RuntimeError("دکمه گیره پیوست پیدا نشد.")
+                page.wait_for_timeout(220)
+                self.pick_attach_menu(page, kind)
+            fc_info.value.set_files(str(path), timeout=12000)
+            self.log("فایل در انتخاب‌گر ایتا قرار گرفت.")
+
+        # فقط گیره ایتا و در صورت نیاز ورودی پنهان — بدون درگ‌ودراپ (روی نوار کناری اشتباه می‌افتاد).
+        for step in ("clip", "input"):
+            if preview_ready(preview):
+                break
+            try:
+                if step == "input":
+                    if self.attach_via_input(page, path, kind):
+                        preview = self.wait_media_preview(page, network, timeout=2.5)
+                else:
+                    open_document_chooser()
+                    preview = self.wait_media_preview(page, network, timeout=4)
+            except Exception as exc:
+                errors.append(exc)
+                self.log(f"مسیر {step} کافی نبود: " + str(exc)[:160])
+        if not preview_ready(preview):
+            detail = " / ".join(str(e)[:120] for e in errors) if errors else ""
+            raise RuntimeError("دیالوگ ارسال فایل باز نشد. " + detail)
+        self.log("دیالوگ/پیش‌نمایش ارسال فایل باز شد؛ کپشن و ارسال…")
+        self.confirm_media_popup(page, kind)
+        self.fill_popup_caption(page, self.state.get("message") or "")
+        self.check(page, network)
+        self.click_popup_send(page, send_key, editor, network, timeout=2.5)
+        upload_wait = min(45, max(6, int(info["size"] / (1024 * 1024)) + 6))
+        self.wait_media_sent(page, editor, network, before, timeout=upload_wait)
+        self.dismiss_compose_menus(page)
+        try:
+            self.ensure_personal_tab(page, network, wait_list=False)
+        except Exception:
+            pass
+        self.log(f"{person['name']}: {kind_label} در گفت‌وگو دیده شد و ثبت شد.")
+
+    def review_imported(self,page,network,person):
+        return True
+
+    def guided_text(self, page, network, person, editor):
+        """For larger queues, never invoke a send command from Python."""
+        self.write_editor(page, editor, self.state["message"], network)
+        self.check(page, network)
+        with self.mutex:
+            person["status"]="sending"
+            person["attempted_at"]=now()
+            self.manual_event.clear()
+            self.manual_decision=None
+            self.manual_prompt={"name":person["name"],"kind":"متن","file_name":"","path":"",
+                "caption":self.state["message"],"attachment_status":"متن در گفت‌وگوی گیرنده آماده شده است. در ایتا آن را بررسی و خودتان ارسال کنید؛ سپس نتیجه را ثبت کنید.",
+                "text_review":True}
+            self.phase="در انتظار بررسی پیام"
+            self.save()
+        self.log(f"{person['name']}: متن آماده است؛ ارسال فقط با اقدام شما در ایتا.")
+        while not self.manual_event.is_set():
+            self.check(page, network)
+            page.wait_for_timeout(250)
+        self.check(page, network)
+        with self.mutex:
+            decision=self.manual_decision
+            self.manual_prompt=None
+            self.phase="در حال ارسال"
+        if decision=="sent":
+            # Confirm the real editor cleared, while retaining explicit human review.
+            self.wait_submit(page, editor, network)
+        else:
+            if decision=="not-sent":
+                with self.mutex:person["status"]="pending"
+            raise RuntimeError("بررسی دستی توسط کاربر متوقف شد.")
+
+    def guided_media(self, page, network, person, editor):
+        # The attachment modal's send action has not been verified. A human opens
+        # Eitaa's actual file chooser, and the app supplies the saved media file.
+        self.check(page, network)
+        path = Path(attachment_path(self.state))
+        kind = attachment_kind(self.state)
+        if not kind or not path.is_file():
+            raise RuntimeError("فایل رسانه ذخیره‌شده پیدا نشد.")
+        info=media_info(path, kind)
+        if self.state.get("media_hash") and info["hash"] != self.state["media_hash"]:
+            raise RuntimeError("محتوای فایل ذخیره‌شده تغییر کرده است.")
+        kind_label=MEDIA_LABELS[kind]
+        with self.mutex:
+            person["status"] = "sending"
+            person["attempted_at"] = now()
+            self.manual_event.clear()
+            self.manual_decision = None
+            self.manual_prompt = {"name":person["name"], "path":str(path), "caption":self.state["message"], "kind":kind_label, "file_name":self.state.get("media_name") or path.name, "attachment_status":"برای انتخاب خودکار فایل، در گفت‌وگوی بازشده روی پیوست (گیره) و گزینه مناسب کلیک کنید."}
+            self.phase = "در انتظار تأیید پیوست"
+            self.save()
+        self.log(f"{kind_label}: در مرورگر گزینه پیوست همان گفت‌وگو را باز کنید؛ پس از پیش‌نمایش، خودتان ارسال را تأیید کنید.")
+
+        def on_chooser(chooser):
+            # This callback is triggered by the user's own action, once only.
+            # Do not fill a chooser after stop, an account warning or a chat change.
+            try:
+                self.check(page, network)
+                if self.manual_event.is_set() or editor.count() != 1 or not editor.is_visible():
+                    raise RuntimeError("گفت‌وگو یا مرحله پیوست تغییر کرده است.")
+                accept = chooser.element.get_attribute("accept") or ""
+                if not chooser_accepts(accept,kind,path.suffix.lower()):
+                    raise RuntimeError("نوع انتخاب فایل ایتا با این رسانه سازگار نیست.")
+                chooser.set_files(str(path),timeout=12000)
+                with self.mutex:
+                    if self.manual_prompt:
+                        self.manual_prompt["attachment_status"]="فایل در انتخاب‌گر ایتا قرار گرفت. پیش‌نمایش و کپشن را بررسی و سپس در ایتا ارسال کنید."
+                self.log("فایل به انتخاب‌گر ایتا داده شد؛ ارسال هنوز تأیید نشده است.")
+            except Exception as exc:
+                with self.mutex:
+                    if self.manual_prompt:
+                        self.manual_prompt["attachment_status"]="انتخاب خودکار انجام نشد. دوباره پیوست را باز کنید و فایل را با مسیر زیر به صورت دستی انتخاب کنید."
+                self.log("انتخاب خودکار پیوست انجام نشد: "+str(exc))
+
+        page.once("filechooser", on_chooser)
+        try:
+            while not self.manual_event.is_set():
+                self.check(page, network)
+                page.wait_for_timeout(200)
+            self.check(page, network)
+        finally:
+            try:page.remove_listener("filechooser",on_chooser)
+            except Exception:pass
+        with self.mutex:
+            decision = self.manual_decision
+            self.manual_prompt = None
+            self.phase = "در حال ارسال"
+        if decision != "sent":
+            if decision == "not-sent":
+                with self.mutex:person["status"] = "pending"
+            raise RuntimeError("مرحله ارسال پیوست توسط کاربر متوقف شد.")
+
+    def resume(self):
+        with self.mutex:
+            if self.busy or not self.state or not self.state.get("paused"):
+                raise ValueError("عملیات متوقف‌شده برای ادامه وجود ندارد.")
+            if any(r["status"] in ("sending", "unknown") for r in self.state["recipients"]):
+                raise ValueError("ابتدا نتیجه ارسال نامشخص را در گفت‌وگوی همان مخاطب بررسی و ثبت کنید.")
+            walking = self.state.get("source") == "walk_personal"
+            if not walking and not any(r["status"] == "pending" for r in self.state["recipients"]):
+                raise ValueError("گیرنده در انتظار باقی نمانده است.")
+            self.state["paused"] = False
+            self.state["pause_reason"] = None
+            self.save()
+        self.begin("در حال ادامه", self.send_walk if self.state.get("source") == "walk_personal" else self.send)
+
+    def resolve(self, payload):
+        with self.mutex:
+            if self.busy or not self.state:
+                raise ValueError("در حال اجرا یا بدون عملیات ذخیره‌شده است.")
+            person = next((r for r in self.state["recipients"] if r["id"] == payload.get("id")), None)
+            outcome = payload.get("outcome")
+            if not person or person["status"] != "unknown" or outcome not in ("sent", "not-sent"):
+                raise ValueError("نتیجه ارسال نامشخص معتبر نیست.")
+            person["status"] = "submitted" if outcome == "sent" else "pending"
+            person["submitted_at"] = now() if outcome == "sent" else None
+            person["error"] = "بررسی و ثبت دستی توسط کاربر"
+            self.save()
+        self.log("نتیجه بررسی دستی ذخیره شد؛ ادامه فقط با انتخاب کاربر انجام می‌شود.")
+
+    def cancel(self):
+        with self.mutex:
+            if self.busy or not self.state:
+                raise ValueError("در حال اجرا یا بدون عملیات ذخیره‌شده است.")
+            walking = self.state.get("source") == "walk_personal"
+            if any(r["status"] == "sending" for r in self.state["recipients"]):
+                raise ValueError("ابتدا ارسال نامشخص را بررسی کنید یا منتظر پایان توقف بمانید.")
+            if not walking and any(r["status"] == "unknown" for r in self.state["recipients"]):
+                raise ValueError("ابتدا ارسال نامشخص را بررسی کنید یا منتظر پایان توقف بمانید.")
+            if walking and not self.state.get("paused"):
+                raise ValueError("ارسال به پیوی‌ها در جریان است؛ اول توقف بزنید.")
+            ok = sum(1 for r in self.state["recipients"] if r["status"] == "submitted")
+            last_ok = next((r for r in reversed(self.state["recipients"]) if r["status"] == "submitted"), None)
+            for person in self.state["recipients"]:
+                if person["status"] in ("pending", "unknown"):
+                    person["status"] = "cancelled"
+                    person["error"] = "باقیمانده پس از توقف لغو شد."
+            self.state["paused"] = False
+            self.state["pause_reason"] = None
+            if walking:
+                note = f"ارسال به بقیه پیوی‌ها لغو شد. {ok} ارسال موفق تا اینجا باقی ماند."
+                if last_ok:
+                    note += f" آخرین موفق: {last_ok.get('name')} (شناسه {last_ok.get('id')})."
+                self.state["walk_report"] = dict(self.state.get("walk_report") or {}, cancelled=True, ok_count=ok)
+            self.save()
+        if walking:
+            self.log(note)
+        else:
+            self.log("گیرندگان باقی‌مانده لغو شدند.")
+

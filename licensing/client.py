@@ -1,0 +1,176 @@
+# -*- coding: utf-8 -*-
+"""License API client for desktop app."""
+from __future__ import annotations
+
+import json
+import secrets
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+from core import APP, atomic_json, read_json
+
+from licensing.config import API_BASE, ENFORCE, REQUEST_TIMEOUT
+from licensing.dpapi import decode_protected, encode_protected
+
+
+class LicenseOfflineError(OSError):
+    """Network unreachable; app may open in offline mode."""
+
+
+class LicenseAPIError(ValueError):
+    pass
+
+
+class LicenseClient:
+    def __init__(self, api_base: str | None = None):
+        self.api_base = (api_base or API_BASE).rstrip("/")
+        self.install_path = APP / "install.json"
+        self.session_validated = False
+        self.offline = False
+        self.account_states: dict[str, str] = {}
+        self._pending_token: str | None = None
+
+    @property
+    def enforce(self) -> bool:
+        return ENFORCE
+
+    def install_id(self) -> str:
+        APP.mkdir(parents=True, exist_ok=True)
+        if self.install_path.exists():
+            try:
+                raw = read_json(self.install_path)
+                blob = raw.get("install_id_protected")
+                if isinstance(blob, str) and blob.strip():
+                    return decode_protected(blob.strip()).decode("utf-8")
+                legacy = raw.get("install_id")
+                if isinstance(legacy, str) and legacy.strip():
+                    return legacy.strip()
+            except Exception:
+                pass
+        value = str(uuid.uuid4())
+        atomic_json(
+            self.install_path,
+            {"version": 1, "install_id_protected": encode_protected(value.encode("utf-8"))},
+        )
+        return value
+
+    def _post(self, path: str, payload: dict) -> dict:
+        url = self.api_base + path
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={"Content-Type": "application/json; charset=utf-8", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+                body = resp.read().decode("utf-8")
+                return json.loads(body) if body.strip() else {}
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = json.loads(exc.read().decode("utf-8"))
+                message = detail.get("detail") or detail.get("error") or str(exc)
+            except Exception:
+                message = exc.reason or str(exc)
+            raise LicenseAPIError(str(message)) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise LicenseOfflineError("اتصال به سرور لایسنس برقرار نشد.") from exc
+
+    def redeem(self, code: str) -> dict:
+        code = (code or "").strip().replace(" ", "").upper()
+        if not code:
+            raise LicenseAPIError("کلید فعال‌سازی خالی است.")
+        result = self._post(
+            "/v1/keys/redeem",
+            {"code": code, "install_id": self.install_id()},
+        )
+        token = result.get("license_token")
+        if isinstance(token, str) and token.strip():
+            self._pending_token = token.strip()
+        return result
+
+    def consume_pending_token(self) -> str | None:
+        token = self._pending_token
+        self._pending_token = None
+        return token
+
+    def bind(self, license_token: str, eitaa_subject: str) -> dict:
+        subject = (eitaa_subject or "").strip()
+        if not subject:
+            raise LicenseAPIError("شناسه حساب ایتا شناسایی نشد.")
+        return self._post(
+            "/v1/accounts/bind",
+            {"license_token": license_token, "eitaa_subject": subject, "install_id": self.install_id()},
+        )
+
+    def validate_startup(self, accounts: list[dict]) -> dict:
+        if not self.enforce:
+            self.session_validated = True
+            self.offline = False
+            self.account_states = {str(a["id"]): "allowed" for a in accounts}
+            return {"offline": False, "accounts": self.account_states}
+        payload_accounts = []
+        for row in accounts:
+            payload_accounts.append(
+                {
+                    "local_account_id": row["id"],
+                    "license_id": row.get("license_id"),
+                    "eitaa_subject": row.get("bound_eitaa_subject"),
+                }
+            )
+        try:
+            result = self._post(
+                "/v1/startup/validate",
+                {"install_id": self.install_id(), "accounts": payload_accounts},
+            )
+        except LicenseOfflineError:
+            self.offline = True
+            self.session_validated = False
+            self.account_states = {str(a["id"]): "offline" for a in accounts}
+            return {"offline": True, "accounts": self.account_states}
+        self.offline = False
+        states = result.get("accounts") or {}
+        self.account_states = {str(k): str(v) for k, v in states.items()}
+        allowed_current = any(s == "allowed" for s in self.account_states.values())
+        has_license = any(a.get("license_id") for a in accounts)
+        self.session_validated = allowed_current or not has_license
+        return result
+
+    def report_identity_mismatch(self, license_id: str, observed_subject: str, expected_subject: str | None) -> None:
+        if not self.enforce or self.offline:
+            return
+        try:
+            self._post(
+                "/v1/accounts/mismatch",
+                {
+                    "install_id": self.install_id(),
+                    "license_id": license_id,
+                    "observed_subject": observed_subject,
+                    "expected_subject": expected_subject,
+                },
+            )
+        except (LicenseOfflineError, LicenseAPIError):
+            pass
+
+    def current_state(self, account_id: str) -> str:
+        return self.account_states.get(str(account_id), "need_key")
+
+    def operations_allowed(self, account_id: str) -> bool:
+        if not self.enforce:
+            return True
+        if self.offline:
+            return False
+        return self.current_state(account_id) == "allowed"
+
+    def needs_activation(self, row: dict) -> bool:
+        if not self.enforce:
+            return False
+        if self.offline:
+            return False
+        state = self.current_state(row["id"])
+        if not row.get("license_id"):
+            return True
+        return state in ("need_key", "need_bind", "identity_mismatch", "revoked")

@@ -1,0 +1,11 @@
+services:
+  license-api:
+    build: .
+    ports:
+      - "8765:8765"
+    environment:
+      LICENSE_ADMIN_SECRET: "${LICENSE_ADMIN_SECRET:-change-me-admin}"
+      LICENSE_JWT_SECRET: "${LICENSE_JWT_SECRET:-change-me-jwt}"
+      LICENSE_KEY_PEPPER: "${LICENSE_KEY_PEPPER:-change-me-pepper}"
+    volumes:
+      - ./data:/app/data

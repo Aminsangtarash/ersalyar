@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+.Python
+build/
+dist/
+.venv/
+venv/
+*.egg-info/
+
+# Secrets and local license DB
+license_server/data/
+*.sqlite3
+license_server/hosting_php/site/config.php
+license_server/hosting_php/private/config.php
+
+# Release binaries and archives
+EitaaSenderDesktop.exe
+Setup.exe
+v8.rar
+
+# IDE / OS
+.cursor/
+Thumbs.db
+Desktop.ini
