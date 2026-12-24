@@ -11,14 +11,14 @@ import tempfile
 from pathlib import Path
 
 try:
-    from PySide6.QtCore import Qt, QTimer, QSize, QLockFile
-    from PySide6.QtGui import QFont, QFontDatabase, QIcon, QPixmap, QColor, QTextOption
+    from PySide6.QtCore import Qt, QTimer, QSize, QLockFile, QUrl
+    from PySide6.QtGui import QFont, QFontDatabase, QIcon, QPixmap, QColor, QTextOption, QDesktopServices
     from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QFrame,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QComboBox,QSpinBox,QPlainTextEdit,QListWidget,QListWidgetItem,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,QFileDialog,QInputDialog,QMessageBox,QScrollArea,QSizePolicy,QButtonGroup,QRadioButton,QLineEdit,QProgressBar,QDialog)
     QT_API = "PySide6"
 except ImportError:
     # Compatibility fallback used for local Linux UI validation; Windows setup installs PySide6.
-    from PySide2.QtCore import Qt, QTimer, QSize, QLockFile
-    from PySide2.QtGui import QFont, QFontDatabase, QIcon, QPixmap, QColor, QTextOption
+    from PySide2.QtCore import Qt, QTimer, QSize, QLockFile, QUrl
+    from PySide2.QtGui import QFont, QFontDatabase, QIcon, QPixmap, QColor, QTextOption, QDesktopServices
     from PySide2.QtWidgets import (QApplication,QMainWindow,QWidget,QFrame,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QComboBox,QSpinBox,QPlainTextEdit,QListWidget,QListWidgetItem,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,QFileDialog,QInputDialog,QMessageBox,QScrollArea,QSizePolicy,QButtonGroup,QRadioButton,QLineEdit,QProgressBar,QDialog)
     QT_API = "PySide2"
 
@@ -30,6 +30,12 @@ RESOURCES = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 STATUS_LABEL = {"pending":"در انتظار", "sending":"در حال ارسال", "submitted":"ثبت ارسال", "unknown":"نامشخص", "cancelled":"لغو شده"}
 STATUS_COLOR = {"pending":"#64748b", "sending":"#a16207", "submitted":"#147d58", "unknown":"#b45309", "cancelled":"#87919f"}
 DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+PHONE_LIST_DISCLAIMER = (
+    "ارسال پیام به شماره‌های ناشناس و افزودن مخاطب از طریق خودکارسازی ممکن است "
+    "با سیاست‌های ایتا ناسازگار باشد و به محدودیت یا مسدود شدن حساب منجر شود. "
+    "مسئولیت کامل استفاده از این قابلیت و هرگونه عواقب آن، از جمله بسته شدن اکانت، "
+    "بر عهدهٔ مالک حساب ایتا است."
+)
 
 def fa(value):
     return str(value).translate(DIGITS)
@@ -283,6 +289,22 @@ class Window(QMainWindow):
         range_row.addWidget(label("از شماره"));range_row.addWidget(self.first);range_row.addWidget(label("تا شماره"));range_row.addWidget(self.last);range_row.addStretch(1)
         self.range_count=label("۱۶ ردیف","muted");range_row.addWidget(self.range_count);rl.addLayout(range_row)
         self.first.valueChanged.connect(self.range_changed);self.last.valueChanged.connect(self.range_changed)
+        phone_row=QHBoxLayout();phone_row.setSpacing(8)
+        self.phone_sample_btn=button("فایل نمونه (اکسل)")
+        self.phone_sample_btn.clicked.connect(self.open_phone_template)
+        self.phone_import_btn=button("بارگذاری لیست شماره (CSV)")
+        self.phone_import_btn.clicked.connect(self.import_phone_list_csv)
+        phone_row.addWidget(self.phone_sample_btn);phone_row.addWidget(self.phone_import_btn,1)
+        rl.addLayout(phone_row)
+        self.phone_csv_hint=label(
+            "ستون‌های phone و first_name (اختیاری last_name). پس از ویرایش در اکسل، CSV UTF-8 ذخیره کنید.",
+            "sectionHint",
+            True,
+        )
+        rl.addWidget(self.phone_csv_hint)
+        self.phone_disclaimer=label(PHONE_LIST_DISCLAIMER,"note",True)
+        self.phone_disclaimer.hide()
+        rl.addWidget(self.phone_disclaimer)
         search_row=QHBoxLayout();self.search_people=QLineEdit();self.search_people.setPlaceholderText("جست‌وجو در صفحه فعلی…");self.search_people.textChanged.connect(self.filter_people);search_row.addWidget(self.search_people,1)
         rl.addLayout(search_row)
         select_row=QHBoxLayout();self.selection_count=label("۰ گیرنده انتخاب شده","sectionHint");select_row.addWidget(self.selection_count,1)
@@ -436,6 +458,59 @@ class Window(QMainWindow):
         self.preview_token=None;self.preview_items=[];self.checked_ids.clear();self.preview_page=0;self.rendered_preview_page=None;self.render_preview([])
         self.view_cache=self.engine.view(self.preview_page,self.status_page,PAGE_SIZE);self.update_controls()
 
+    def confirm_phone_list_disclaimer(self, title="لیست شماره"):
+        box=QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setIcon(QMessageBox.Warning)
+        box.setText(PHONE_LIST_DISCLAIMER)
+        box.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
+        ok_btn=box.button(QMessageBox.Ok)
+        if ok_btn:
+            ok_btn.setText("متوجه شدم")
+        cancel_btn=box.button(QMessageBox.Cancel)
+        if cancel_btn:
+            cancel_btn.setText("انصراف")
+        return box.exec()==QMessageBox.Ok
+
+    def open_phone_template(self):
+        xlsx=RESOURCES/"phone-list-template.xlsx"
+        if not xlsx.is_file():
+            self.fail("فایل phone-list-template.xlsx در پوشه برنامه نیست.")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(xlsx.resolve())))
+        csv_hint=RESOURCES/"phone-list-template.csv"
+        if csv_hint.is_file():
+            self.fail("")
+            QMessageBox.information(
+                self,
+                "فایل نمونه",
+                "الگوی اکسل باز شد. برای بارگذاری در برنامه از CSV UTF-8 استفاده کنید؛ "
+                "phone-list-template.csv در همان پوشه برنامه است.",
+            )
+
+    def import_phone_list_csv(self):
+        if not self.license_allows_operations():
+            self.fail("برای بارگذاری، لایسنس و اتصال اینترنت را بررسی کنید.")
+            return
+        if self.engine.view(self.preview_page,self.status_page,PAGE_SIZE).get("busy"):
+            return
+        if not self.confirm_phone_list_disclaimer("بارگذاری لیست شماره"):
+            return
+        path,_=QFileDialog.getOpenFileName(self,"بارگذاری لیست شماره (CSV)","","CSV (*.csv)")
+        if not path:
+            return
+        try:
+            self.engine.import_phone_list(path)
+            self.preview_token=None
+            self.preview_items=[]
+            self.checked_ids.clear()
+            self.preview_page=0
+            self.rendered_preview_page=None
+            self.fail("")
+        except Exception as exc:
+            self.fail(exc)
+        self.refresh()
+
     def request_preview(self):
         first,last=self.first.value(),self.last.value()
         if not (1<=first<=last<=MAX_RANGE_END and last-first+1<=MAX_RANGE_SIZE):
@@ -523,7 +598,8 @@ class Window(QMainWindow):
             rank=r.get("rank",i+1)
             pid=r["id"]
             is_blocked=bool(r.get("blocked")) or pid in blocked_set
-            text=f"{fa(rank)}  |  {r['name']}  ·  {pid}"
+            show_id=r.get("phone") or pid
+            text=f"{fa(rank)}  |  {r['name']}  ·  {show_id}"
             if is_blocked:text+="  ·  مسدود"
             item=QListWidgetItem(text)
             item.setData(Qt.UserRole,pid)
@@ -534,7 +610,13 @@ class Window(QMainWindow):
             else:
                 item.setFlags(item.flags()|Qt.ItemIsUserCheckable)
                 item.setCheckState(Qt.Checked if pid in self.checked_ids else Qt.Unchecked)
-                if r.get("consent_at"):item.setToolTip("رضایت: "+r["consent_at"]+" | "+r.get("consent_source",""))
+                if r.get("consent_at"):
+                    item.setToolTip("رضایت: "+r["consent_at"]+" | "+r.get("consent_source",""))
+                elif r.get("phone"):
+                    tip="شماره: "+str(r["phone"])
+                    if r.get("peer_id"):
+                        tip+=" | شناسه ایتا: "+str(r["peer_id"])
+                    item.setToolTip(tip)
             self.people.addItem(item)
         self.people.blockSignals(False);self.empty_hint.setVisible(not items);self.people.setVisible(bool(items))
         self.filter_people(self.search_people.text());self.update_controls()
@@ -542,10 +624,15 @@ class Window(QMainWindow):
         ids=self.selected_ids()
         if not ids:return
         imported=self.view_cache.get("preview_source")=="consent_csv"
+        phone_list=self.view_cache.get("preview_source")=="phone_list"
+        if phone_list and not self.confirm_phone_list_disclaimer("شروع ارسال لیست شماره"):
+            return
         action="پیام برای هر مخاطب به‌صورت خودکار در ایتا ارسال می‌شود."
+        if phone_list:
+            action+=" برای هر شماره، مخاطب در ایتا افزوده یا باز می‌شود."
         prompt=f"{fa(len(ids))} نفر انتخاب شده‌اند.\nآیا همه گیرندگان انتظار دریافت این پیام را دارند؟\n{action}\nپیش‌نویس قبلی همان گفت‌وگو پاک می‌شود."
         if QMessageBox.question(self,"بررسی گیرندگان",prompt)!=QMessageBox.Yes:return
-        payload={"preview_token":self.view_cache.get("preview_token"),"ids":ids,"reviewed_recipients":True,"consent_roster_reviewed":imported,"message":self.message.toPlainText(),"media_type":self.kind(),"media_path":str(self.media_file) if self.kind()!="text" and self.media_file else None}
+        payload={"preview_token":self.view_cache.get("preview_token"),"ids":ids,"reviewed_recipients":True,"consent_roster_reviewed":imported,"phone_list_acknowledged":phone_list,"message":self.message.toPlainText(),"media_type":self.kind(),"media_path":str(self.media_file) if self.kind()!="text" and self.media_file else None}
         try:
             self.engine.prepare(payload)
         except DuplicateRecipientsError as exc:
@@ -715,9 +802,18 @@ class Window(QMainWindow):
         active=bool(summary.get("pending",0) or summary.get("sending",0) or summary.get("unknown",0))
         unresolved=bool(summary.get("sending",0) or summary.get("unknown",0));has_content=bool(self.media_file) if self.kind()!="text" else bool(self.message.toPlainText().strip());sel=len(self.checked_ids)
         imported=v.get("preview_source")=="consent_csv"
+        phone_list=v.get("preview_source")=="phone_list"
         self.selection_count.setText(f"{fa(sel)} انتخاب شده از {fa(v.get('preview_total',0))} ردیف")
-        self.source_hint.setText("فهرست محلی رضایت‌داده · ارسال خودکار" if imported else "شماره آغاز و پایان بر اساس ترتیب فهرست شخصی در زمان دریافت است.")
-        self.review_note.setText("رضایت فعال را پیش از ارسال بررسی کنید. پیام‌ها به‌صورت خودکار ارسال می‌شوند." if imported else "بازه بگیرید و انتخاب کنید، یا بدون بازه «ارسال به همه پیوی‌ها» را بزنید.")
+        if phone_list:
+            self.source_hint.setText("لیست شماره CSV · افزودن مخاطب و ارسال خودکار در ایتا")
+            self.review_note.setText("هشدار مسئولیت را بخوانید. گیرندگان را انتخاب کنید و «شروع ارسال» را بزنید.")
+        elif imported:
+            self.source_hint.setText("فهرست محلی رضایت‌داده · ارسال خودکار")
+            self.review_note.setText("رضایت فعال را پیش از ارسال بررسی کنید. پیام‌ها به‌صورت خودکار ارسال می‌شوند.")
+        else:
+            self.source_hint.setText("شماره آغاز و پایان بر اساس ترتیب فهرست شخصی در زمان دریافت است.")
+            self.review_note.setText("بازه بگیرید و انتخاب کنید، یا بدون بازه «ارسال به همه پیوی‌ها» را بزنید.")
+        self.phone_disclaimer.setVisible(phone_list)
         self.send_btn.setText("شروع ارسال")
         walking=(state.get("source")=="walk_personal")
         self.footer_state.setText((f"{fa(sel)} گیرنده منتخب · ارسال خودکار") if sel else ("پیام آماده است؛ بازه بگیرید یا به همه پیوی‌ها بفرستید." if has_content else "ابتدا پیام را مشخص کنید."))
@@ -726,7 +822,9 @@ class Window(QMainWindow):
         has_queue = walking or bool(summary.get("pending", 0)) or bool(summary.get("unknown", 0))
         show_resume = paused and has_queue and not unresolved
         show_cancel = paused and has_queue and not summary.get("sending", 0)
-        self.send_btn.setEnabled(licensed and not busy and not active and bool(v.get("preview_token")) and has_content and sel>=1 and (imported or sel<=MAX_RECIPIENTS))
+        self.send_btn.setEnabled(licensed and not busy and not active and bool(v.get("preview_token")) and has_content and sel>=1 and (imported or phone_list or sel<=MAX_RECIPIENTS))
+        self.phone_import_btn.setEnabled(licensed and not busy)
+        self.phone_sample_btn.setEnabled(not busy)
         self.send_all_btn.setEnabled(licensed and not busy and not active and has_content)
         self.login_btn.setEnabled(
             licensed

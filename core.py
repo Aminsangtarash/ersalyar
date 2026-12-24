@@ -314,6 +314,87 @@ def read_consent_csv(path, stop=None):
     return rows,revoked
 
 
+def normalize_phone(raw):
+    digits = re.sub(r"\D", "", str(raw or ""))
+    if not digits:
+        raise ValueError("شماره تلفن خالی است.")
+    if digits.startswith("00"):
+        digits = digits[2:]
+    if len(digits) == 10 and digits.startswith("9"):
+        digits = "98" + digits
+    elif len(digits) == 11 and digits.startswith("09"):
+        digits = "98" + digits[1:]
+    elif len(digits) == 12 and digits.startswith("989"):
+        pass
+    elif len(digits) == 13 and digits.startswith("989"):
+        pass
+    elif 10 <= len(digits) <= 15:
+        pass
+    else:
+        raise ValueError("شماره با قالب ۰۹… یا ۹۸… سازگار نیست.")
+    if not re.fullmatch(r"\d{10,15}", digits):
+        raise ValueError("شماره فقط باید رقم باشد.")
+    return digits
+
+
+def phone_for_eitaa_form(normalized):
+    if normalized.startswith("98") and len(normalized) >= 12:
+        return "0" + normalized[2:]
+    return normalized
+
+
+def default_phone_first_name(normalized):
+    tail = normalized[-4:] if len(normalized) >= 4 else normalized
+    return f"کاربر{tail}"
+
+
+def read_phone_csv(path, stop=None):
+    rows = []
+    seen = set()
+    with Path(path).open("r", encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        fields = { (f or "").strip().lower(): f for f in (reader.fieldnames or []) }
+        if "phone" not in fields:
+            raise ValueError("ستون phone در فایل CSV لازم است.")
+        for ix, raw in enumerate(reader, 2):
+            if stop and stop.is_set():
+                raise RuntimeError("دریافت فایل متوقف شد.")
+            try:
+                phone_raw = (raw.get(fields["phone"]) or "").strip()
+                if not phone_raw:
+                    raise ValueError("شماره خالی است.")
+                normalized = normalize_phone(phone_raw)
+                if normalized in seen:
+                    raise ValueError("شماره تکراری است.")
+                seen.add(normalized)
+                first_key = fields.get("first_name") or fields.get("firstname")
+                last_key = fields.get("last_name") or fields.get("lastname")
+                first = (raw.get(first_key) or "").strip() if first_key else ""
+                last = (raw.get(last_key) or "").strip() if last_key else ""
+                if not first:
+                    first = default_phone_first_name(normalized)
+                if not last:
+                    last = ""
+                display = first if not last else f"{first} {last}".strip()
+                rows.append(
+                    {
+                        "id": normalized,
+                        "phone": normalized,
+                        "first_name": first,
+                        "last_name": last,
+                        "name": display,
+                        "rank": len(rows) + 1,
+                    }
+                )
+            except ValueError as exc:
+                raise ValueError(f"ردیف {ix}: {exc}") from exc
+    if not rows:
+        raise ValueError("هیچ شماره‌ای در فایل نیست.")
+    if len(rows) > MAX_RECIPIENTS:
+        raise ValueError(f"حداکثر {MAX_RECIPIENTS} شماره در هر فایل مجاز است.")
+    return rows
+
+
 class DuplicateRecipientsError(ValueError):
     def __init__(self, submitted, uncertain):
         self.submitted=tuple(submitted)
@@ -379,11 +460,18 @@ class Application:
         people = self.state.get("recipients", [])
         ids = [r.get("id") for r in people]
         imported=self.state.get("source")=="consent_csv"
+        phone_list=self.state.get("source")=="phone_list"
         walking=self.state.get("source")=="walk_personal"
-        if ((not people and not walking) or (not imported and not walking and len(people)>MAX_RECIPIENTS) or len(set(ids)) != len(ids)
-                or any(not isinstance(i, str) or not re.fullmatch(r"\d+", i) for i in ids)
+        if ((not people and not walking) or (not imported and not phone_list and not walking and len(people)>MAX_RECIPIENTS)
+                or len(set(ids)) != len(ids)
                 or any(r.get("status") not in {"pending", "sending", "submitted", "unknown", "cancelled"} for r in people)):
             raise RuntimeError("Invalid campaign record. No messages will be sent.")
+        if not phone_list:
+            if any(not isinstance(i, str) or not re.fullmatch(r"\d+", i) for i in ids):
+                raise RuntimeError("Invalid campaign record. No messages will be sent.")
+        else:
+            if any(not isinstance(i, str) or not re.fullmatch(r"\d{10,15}", i) for i in ids):
+                raise RuntimeError("Invalid campaign record. No messages will be sent.")
         if imported:
             for person in people:validate_consent(person)
         changed = False
@@ -524,10 +612,20 @@ class Application:
         except Exception:
             return ""
 
+    def chat_peer_id(self, person):
+        if (self.state or {}).get("source") == "phone_list":
+            peer = person.get("peer_id")
+            if not peer:
+                raise RuntimeError("شناسه گفتگوی ایتا هنوز ثبت نشده است.")
+            return str(peer)
+        return str(person["id"])
+
     def enforce_send_policy(self, page, network, person):
         self.check(page, network)
-        pid = str(person["id"])
-        if self.is_peer_blocked(pid):
+        pid = self.chat_peer_id(person)
+        if self.is_peer_blocked(pid) or (
+            (self.state or {}).get("source") == "phone_list" and self.is_peer_blocked(str(person["id"]))
+        ):
             raise RuntimeError(f"مخاطب در لیست مسدودی برنامه است: {person.get('name') or pid}")
         token = self.opt_out_token()
         if not token:
@@ -584,6 +682,18 @@ class Application:
             self.preview_token=secrets.token_hex(16)
         self.log(f"فایل رضایت: {len(rows)} مخاطب فعال؛ {revoked} مخاطب لغو رضایت کنار گذاشته شد.")
         self.log("فهرست رضایت‌داده بارگذاری شد؛ ارسال به‌صورت خودکار انجام می‌شود.")
+
+    def import_phone_list(self, path):
+        with self.mutex:
+            self.preview = []
+            self.preview_token = None
+            self.preview_source = "phone_list"
+        rows = read_phone_csv(path, self.stop_event)
+        with self.mutex:
+            self.preview = rows
+            self.preview_token = secrets.token_hex(16)
+        self.log(f"لیست شماره: {len(rows)} مخاطب بارگذاری شد.")
+        self.log("پس از انتخاب گیرندگان و تأیید هشدار، ارسال خودکار انجام می‌شود.")
 
     def preview_ids(self,token):
         with self.mutex:
@@ -1006,12 +1116,15 @@ class Application:
                 raise ValueError("ابتدا پیش‌نمایش گیرندگان را دریافت کنید.")
             selected=payload.get("ids")
             imported=self.preview_source=="consent_csv"
+            phone_list=self.preview_source=="phone_list"
             if (not isinstance(selected,list) or not selected or
-                (not imported and len(selected)>MAX_RECIPIENTS) or
+                (not imported and not phone_list and len(selected)>MAX_RECIPIENTS) or
                 any(not isinstance(i,str) for i in selected) or len(set(selected))!=len(selected)):
                 raise ValueError("گیرندگان باید متفاوت و از فهرست معتبر انتخاب شده باشند.")
             if imported and payload.get("consent_roster_reviewed") is not True:
                 raise ValueError("فهرست رضایت و بررسی دستی هر پیام باید تأیید شود.")
+            if phone_list and payload.get("phone_list_acknowledged") is not True:
+                raise ValueError("هشدار مسئولیت لیست شماره را تأیید کنید.")
             if payload.get("reviewed_recipients") is not True:
                 raise ValueError("گیرندگان مورد انتظار و پیام را قبل از شروع بررسی کنید.")
             allowed = {r["id"]: r for r in self.preview}
@@ -1070,15 +1183,26 @@ class Application:
             elif raw is not None:
                 media_path = self.data_dir / ("media_" + cid + extension)
                 media_path.write_bytes(raw);media_type="image";media_name=media_path.name
+            source = "consent_csv" if imported else ("phone_list" if phone_list else "personal")
+            recipient_keys = ("id", "name", "rank")
+            if imported:
+                recipient_keys += ("consent_status", "consent_at", "consent_source")
+            if phone_list:
+                recipient_keys += ("phone", "first_name", "last_name", "peer_id")
+            def _campaign_recipient(r):
+                row = {k: r[k] for k in recipient_keys if k in r}
+                row.setdefault("status", "pending")
+                row.setdefault("error", None)
+                return row
             self.state = {"id":cid, "fingerprint":content_hash, "message":text,
                           "media_type":media_type, "media_path":str(media_path) if media_path else None,
                           "media_hash":media_hash, "media_name":media_name,
-                          "source":"consent_csv" if imported else "personal",
+                          "source":source,
                           "review_required":False,
                           "manual_repeat":manual_repeat,
                           "image_path":str(media_path) if media_type=="image" else None,
                           "image":media_type=="image", "created_at":now(), "paused":False, "pause_reason":None,
-                          "recipients":[dict({k:r[k] for k in ("id","name","rank","consent_status","consent_at","consent_source") if k in r}, status="pending",error=None) for r in recipients]}
+                          "recipients":[_campaign_recipient(r) for r in recipients]}
             self.save()
             self.preview_token = None
             self.preview=[]
@@ -1266,6 +1390,7 @@ class Application:
         def action(page, network):
             chats = self.personal(page, network)
             imported=self.state.get("source")=="consent_csv"
+            phone_list=self.state.get("source")=="phone_list"
             for person in self.state["recipients"]:
                 if person["status"] in ("submitted", "cancelled"):
                     continue
@@ -1278,9 +1403,13 @@ class Application:
                     pid = person["id"]
                     rank=person.get("rank")
                     label=f"{person['name']}" + (f" · ردیف {rank}" if rank else "")
-                    chat = self.resolve_chat_row(
-                        page, network, chats, person, search_name=None,
-                    )
+                    if phone_list:
+                        chat = self.open_chat_for_phone_contact(page, network, person, chats)
+                        chats = self.ensure_personal_tab(page, network, wait_list=False)
+                    else:
+                        chat = self.resolve_chat_row(
+                            page, network, chats, person, search_name=None,
+                        )
                     if imported:
                         validate_consent(person)
                         actual=chat.locator(".peer-title").first.inner_text(timeout=3000)
@@ -1288,6 +1417,8 @@ class Application:
                             raise RuntimeError("نام مخاطب در ایتا با فهرست رضایت یکسان نیست؛ فهرست را بررسی کنید.")
                     self.deliver_open_chat(page, network, person, send_key, chat, chats=chats)
                     self.log(f"{person['name']}: ثبت ارسال در رابط کاربری، {time.perf_counter()-start:.2f} ثانیه")
+                    if phone_list:
+                        page.wait_for_timeout(1200)
                 except Exception as exc:
                     if self._is_fatal_send_error(exc):
                         raise
@@ -1421,7 +1552,7 @@ class Application:
             pass
 
     def ensure_chat_editor(self, page, network, person, chat, chats=None):
-        pid = person["id"]
+        pid = self.chat_peer_id(person)
         selector = f'div.input-message-input[role="textbox"][data-peer-id="{pid}"]:not(.input-field-input-fake)'
         last_error = "کادر پیام دیده نشد."
         current_chat = chat
@@ -1459,7 +1590,6 @@ class Application:
         raise RuntimeError(f"گفتگو باز نشد؛ کادر پیام برای شناسه {pid} آماده نشد. {last_error[:200]}")
 
     def deliver_open_chat(self, page, network, person, send_key, chat, chats=None):
-        pid = person["id"]
         editor = self.ensure_chat_editor(page, network, person, chat, chats)
         self.enforce_send_policy(page, network, person)
         draft = norm(editor.inner_text(timeout=3000))
@@ -1500,6 +1630,193 @@ class Application:
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline and not self.stop_event.is_set() and not page.is_closed():
                 page.wait_for_timeout(250)
+
+    def _click_by_text(self, page, pattern, *, scope=None, flags="i"):
+        return page.evaluate(
+            """([args]) => {
+                const re = new RegExp(args.pattern, args.flags || 'i');
+                const root = args.scope ? document.querySelector(args.scope) : document.body;
+                if (!root) return false;
+                const tags = 'button,a,[role="button"],.btn,.menu-item,.btn-menu-item,.ripple-container';
+                for (const el of root.querySelectorAll(tags)) {
+                    const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (!text || text.length > 160) continue;
+                    const r = el.getBoundingClientRect();
+                    const s = getComputedStyle(el);
+                    if (r.width < 6 || r.height < 6 || s.display === 'none' || s.visibility === 'hidden') continue;
+                    if (re.test(text)) {
+                        el.click();
+                        return true;
+                    }
+                }
+                return false;
+            }""",
+            {"pattern": pattern, "flags": flags, "scope": scope},
+        )
+
+    def _click_visible_selectors(self, page, selectors):
+        for sel in selectors:
+            loc = page.locator(sel)
+            if loc.count() >= 1:
+                try:
+                    loc.first.click(timeout=4000)
+                    return True
+                except Exception:
+                    continue
+        return False
+
+    def _capture_open_peer_id(self, page, timeout_ms=8000):
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
+            pid = page.evaluate(
+                """() => {
+                    const ed = document.querySelector('div.input-message-input[role="textbox"][data-peer-id]:not(.input-field-input-fake)');
+                    if (ed) {
+                        const pid = ed.getAttribute('data-peer-id');
+                        if (pid && /^\\d+$/.test(pid)) return pid;
+                    }
+                    const row = document.querySelector('a.chatlist-chat[data-peer-id].active, a.chatlist-chat.active[data-peer-id]');
+                    if (row && row.dataset.peerId) return row.dataset.peerId;
+                    return null;
+                }"""
+            )
+            if pid:
+                return str(pid)
+            page.wait_for_timeout(200)
+        return None
+
+    def _fill_visible_inputs(self, page, values):
+        """Fill tel then text inputs in visible overlays (add-contact dialog)."""
+        page.evaluate(
+            """([vals]) => {
+                const vis = (el) => {
+                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                    return r.width > 4 && r.height > 4 && s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                const inputs = [...document.querySelectorAll('input,textarea')].filter(vis);
+                const tel = inputs.find(el => el.type === 'tel' || el.inputMode === 'tel');
+                const textish = inputs.filter(el => !['hidden','checkbox','radio','submit','button'].includes(el.type));
+                if (vals.phone && tel) {
+                    tel.focus();
+                    tel.value = vals.phone;
+                    tel.dispatchEvent(new Event('input', {bubbles: true}));
+                    tel.dispatchEvent(new Event('change', {bubbles: true}));
+                }
+                const named = textish.filter(el => el !== tel);
+                if (vals.first && named[0]) {
+                    named[0].focus();
+                    named[0].value = vals.first;
+                    named[0].dispatchEvent(new Event('input', {bubbles: true}));
+                }
+                if (vals.last && named[1]) {
+                    named[1].focus();
+                    named[1].value = vals.last;
+                    named[1].dispatchEvent(new Event('input', {bubbles: true}));
+                }
+            }""",
+            values,
+        )
+
+    def open_chat_for_phone_contact(self, page, network, person, chats):
+        if person.get("peer_id"):
+            proxy = dict(person)
+            proxy["id"] = str(person["peer_id"])
+            return self.resolve_chat_row(
+                page, network, chats, proxy, search_name=person.get("name"),
+            )
+        self.log(f"افزودن/باز کردن مخاطب برای {person.get('name')} · {person.get('phone') or person.get('id')}…")
+        chats = self.ensure_personal_tab(page, network)
+        page.wait_for_timeout(400)
+        fab_selectors = (
+            ".btn-circle.btn-menu-toggle:visible",
+            "button.btn-circle.btn-menu-toggle:visible",
+            ".chatlist-container .btn-circle:visible",
+            ".folders-tabs-scrollable + .btn-circle:visible",
+            "button.btn-circle:visible",
+        )
+        if not self._click_visible_selectors(page, fab_selectors):
+            if not self._click_by_text(page, r"منوی جدید|گفتگوی جدید|new"):
+                raise RuntimeError("دکمه منوی شناور ایتا پیدا نشد.")
+        page.wait_for_timeout(500)
+        if not self._click_by_text(page, r"گفتگوی خصوصی جدید|خصوصی جدید|private"):
+            if not self._click_by_text(page, r"گفتگو|chat"):
+                raise RuntimeError("گزینه «گفتگوی خصوصی جدید» در منو پیدا نشد.")
+        page.wait_for_timeout(600)
+        add_selectors = (
+            ".btn-circle:visible",
+            "button[aria-label*='Add']:visible",
+            "button[aria-label*='افزودن']:visible",
+        )
+        if not self._click_visible_selectors(page, add_selectors):
+            if not self._click_by_text(page, r"افزودن|جستجو|add|search"):
+                self.log("دکمه افزودن/جستجو در گفتگوی جدید دیده نشد؛ مستقیم به فرم می‌رویم.")
+        page.wait_for_timeout(450)
+        form_phone = phone_for_eitaa_form(person.get("phone") or person["id"])
+        self._fill_visible_inputs(
+            page,
+            {"phone": form_phone, "first": person.get("first_name") or person.get("name"), "last": person.get("last_name") or ""},
+        )
+        page.wait_for_timeout(300)
+        if not self._click_by_text(page, r"^افزودن$|add contact|اضافه"):
+            self._click_by_text(page, r"افزودن|add")
+        page.wait_for_timeout(700)
+        query = person.get("name") or form_phone
+        try:
+            row, peer_id = self._open_first_search_chat(page, network, query)
+        except Exception as first_exc:
+            self.log("جست‌وجو با نام ناموفق؛ با شماره دوباره امتحان می‌شود.")
+            try:
+                row, peer_id = self._open_first_search_chat(page, network, form_phone)
+            except Exception as exc:
+                raise RuntimeError(f"مخاطب پس از افزودن در جست‌وجو پیدا نشد: {first_exc}") from exc
+        if not peer_id:
+            peer_id = self._capture_open_peer_id(page) or row.get_attribute("data-peer-id")
+        if not peer_id or not re.fullmatch(r"\d+", str(peer_id)):
+            raise RuntimeError("شناسه گفتگو (peer_id) پس از باز کردن چت خوانده نشد.")
+        person["peer_id"] = str(peer_id)
+        with self.mutex:
+            self.save()
+        self.log(f"شناسه ایتا ثبت شد: {peer_id} برای {person.get('name')}")
+        proxy = dict(person)
+        proxy["id"] = str(peer_id)
+        return self.resolve_chat_row(page, network, chats, proxy, search_name=person.get("name"))
+
+    def _open_first_search_chat(self, page, network, query):
+        self.check(page, network)
+        query = norm(str(query))
+        if not query:
+            raise RuntimeError("عبارت جست‌وجو خالی است.")
+        self.dismiss_eitaa_search(page)
+        toggle = page.locator(MAIN_SEARCH_TOGGLE + ":visible")
+        if toggle.count() == 0:
+            raise RuntimeError("کادر جست‌وجوی ایتا در صفحه پیدا نشد.")
+        toggle.first.click(timeout=8000)
+        page.wait_for_timeout(450)
+        search_input = page.locator(SEARCH_INPUT).first
+        search_input.wait_for(state="visible", timeout=10000)
+        search_input.click(timeout=4000)
+        search_input.fill("", timeout=3000)
+        search_input.fill(query, timeout=5000)
+        page.wait_for_timeout(700)
+        target = page.locator(".search-super a.chatlist-chat[data-peer-id], a.chatlist-chat[data-peer-id]")
+        deadline = time.monotonic() + 22
+        while time.monotonic() < deadline:
+            self.check(page, network)
+            if target.count() >= 1:
+                row = target.first
+                peer_id = row.get_attribute("data-peer-id")
+                row.click(timeout=5000)
+                page.wait_for_timeout(500)
+                peer_id = peer_id or self._capture_open_peer_id(page, 4000)
+                self.dismiss_eitaa_search(page)
+                chats = self.ensure_personal_tab(page, network, wait_list=False)
+                if peer_id:
+                    personal = chats.locator(f'a.chatlist-chat[data-peer-id="{peer_id}"]')
+                    if personal.count() >= 1:
+                        return personal.first, str(peer_id)
+                return row, str(peer_id) if peer_id else None
+            page.wait_for_timeout(250)
+        raise RuntimeError("جست‌وجوی ایتا گفتگوی موردنظر را نشان نداد.")
 
     def dismiss_eitaa_search(self, page):
         """Close search only when its panel is actually visible — never during normal personal browse."""
