@@ -27,6 +27,7 @@ a = Analysis(
         "licensing.verify",
         "accounts",
         "core",
+        "openpyxl",
     ]
     + _playwright_hidden,
     hookspath=[],

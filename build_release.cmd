@@ -28,7 +28,7 @@ if not exist "%VENV%\Scripts\python.exe" (
 set "VPY=%VENV%\Scripts\python.exe"
 "%VPY%" -m pip install --no-input --upgrade pip
 if errorlevel 1 exit /b 1
-"%VPY%" -m pip install --no-input "playwright>=1.55,<2" "PySide6>=6.8,<7" "pyinstaller>=6.15,<7" "PyJWT>=2.8,<3" "cryptography>=42,<45"
+"%VPY%" -m pip install --no-input "playwright>=1.55,<2" "PySide6>=6.8,<7" "pyinstaller>=6.15,<7" "PyJWT>=2.8,<3" "cryptography>=42,<45" "openpyxl>=3.1,<4"
 if errorlevel 1 exit /b 1
 
 echo Building one-file executable...

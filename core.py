@@ -384,60 +384,165 @@ def phone_for_eitaa_contact_suffix(phone_raw):
     raise ValueError("شماره برای فیلد +98 ایتا باید موبایل ۱۰ رقمی 9xxxxxxxxx باشد.")
 
 
-def phone_name_with_list_index(base: str, index: int) -> str:
-    """Unique first name in Eitaa contact/search when Excel rows share the same name."""
+def _phone_list_index_column(fields: dict) -> str | None:
+    for alias in ("index", "shakhis", "ref", "code", "شاخص", "ردیف"):
+        col = fields.get(alias)
+        if col:
+            return col
+    return None
+
+
+def phone_list_shakhis_digits(normalized: str, raw_from_csv: str = "") -> str:
+    """Per-row index number: from Excel column or full mobile 9xxxxxxxxx (not row 1,2,3)."""
+    raw = (raw_from_csv or "").strip()
+    if raw:
+        digits = re.sub(r"\D", "", raw)
+        return digits if digits else raw
+    digits = re.sub(r"\D", "", str(normalized or ""))
+    if digits.startswith("98") and len(digits) >= 12:
+        tail = digits[2:]
+    elif digits.startswith("0"):
+        tail = digits[1:]
+    else:
+        tail = digits
+    if re.fullmatch(r"9\d{9}", tail):
+        return tail
+    return tail if tail else digits
+
+
+def phone_name_with_list_index(base: str, shakhis: str) -> str:
+    """Append index digits to Eitaa first name for unique search."""
     base = (base or "").strip()
-    n = max(1, int(index))
+    idx = (shakhis or "").strip()
+    if not idx:
+        raise ValueError("عدد شاخص خالی است.")
     if not base:
-        return f"کاربر{n}"
-    if re.search(r"\s+\d{1,6}$", base):
-        return re.sub(r"\s+\d{1,6}$", f" {n}", base)
-    return f"{base} {n}"
+        return f"کاربر{idx}"
+    if re.search(r"[\s\-_]\d{3,15}$", base):
+        return re.sub(r"([\s\-_])\d{3,15}$", rf"\1{idx}", base)
+    return f"{base} {idx}"
 
 
-def read_phone_csv(path, stop=None):
+def _excel_cell_text(value) -> str:
+    if value is None or value is False:
+        return ""
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if abs(value) >= 1e9 or value == int(value):
+            return str(int(round(value)))
+        text = f"{value:.15g}"
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+        return text
+    text = str(value).strip()
+    if re.fullmatch(r"\d+\.0+", text):
+        return text.split(".", 1)[0]
+    return text
+
+
+def _parse_phone_table_rows(fieldnames, row_dicts, stop=None, *, first_row_number=2):
+    fields = {(f or "").strip().lower(): f for f in (fieldnames or []) if f}
+    if "phone" not in fields:
+        raise ValueError("ستون phone در فایل لازم است.")
     rows = []
     seen = set()
-    with Path(path).open("r", encoding="utf-8-sig", newline="") as stream:
-        reader = csv.DictReader(stream)
-        fields = { (f or "").strip().lower(): f for f in (reader.fieldnames or []) }
-        if "phone" not in fields:
-            raise ValueError("ستون phone در فایل CSV لازم است.")
-        for ix, raw in enumerate(reader, 2):
-            if stop and stop.is_set():
-                raise RuntimeError("دریافت فایل متوقف شد.")
-            try:
-                phone_raw = (raw.get(fields["phone"]) or "").strip()
-                if not phone_raw:
-                    raise ValueError("شماره خالی است.")
-                normalized = normalize_phone(phone_raw)
-                if normalized in seen:
-                    raise ValueError("شماره تکراری است.")
-                seen.add(normalized)
-                first_key = fields.get("first_name") or fields.get("firstname")
-                last_key = fields.get("last_name") or fields.get("lastname")
-                first = (raw.get(first_key) or "").strip() if first_key else ""
-                last = (raw.get(last_key) or "").strip() if last_key else ""
-                rank = len(rows) + 1
-                first = phone_name_with_list_index(first, rank)
-                display = first if not last else f"{first} {last}".strip()
-                rows.append(
-                    {
-                        "id": normalized,
-                        "phone": normalized,
-                        "first_name": first,
-                        "last_name": last,
-                        "name": display,
-                        "rank": rank,
-                    }
-                )
-            except ValueError as exc:
-                raise ValueError(f"ردیف {ix}: {exc}") from exc
+    first_key = fields.get("first_name") or fields.get("firstname")
+    last_key = fields.get("last_name") or fields.get("lastname")
+    index_col = _phone_list_index_column(fields)
+    phone_key = fields["phone"]
+    for ix, raw in enumerate(row_dicts, first_row_number):
+        if stop and stop.is_set():
+            raise RuntimeError("دریافت فایل متوقف شد.")
+        try:
+            phone_raw = (raw.get(phone_key) or "").strip()
+            if not phone_raw:
+                raise ValueError("شماره خالی است.")
+            normalized = normalize_phone(phone_raw)
+            if normalized in seen:
+                raise ValueError("شماره تکراری است.")
+            seen.add(normalized)
+            first = (raw.get(first_key) or "").strip() if first_key else ""
+            last = (raw.get(last_key) or "").strip() if last_key else ""
+            raw_index = (raw.get(index_col) or "").strip() if index_col else ""
+            rank = len(rows) + 1
+            shakhis = phone_list_shakhis_digits(normalized, raw_index)
+            first = phone_name_with_list_index(first, shakhis)
+            display = first if not last else f"{first} {last}".strip()
+            rows.append(
+                {
+                    "id": normalized,
+                    "phone": normalized,
+                    "first_name": first,
+                    "last_name": last,
+                    "name": display,
+                    "rank": rank,
+                    "shakhis": shakhis,
+                }
+            )
+        except ValueError as exc:
+            raise ValueError(f"ردیف {ix}: {exc}") from exc
     if not rows:
         raise ValueError("هیچ شماره‌ای در فایل نیست.")
     if len(rows) > MAX_RECIPIENTS:
         raise ValueError(f"حداکثر {MAX_RECIPIENTS} شماره در هر فایل مجاز است.")
     return rows
+
+
+def read_phone_csv(path, stop=None):
+    with Path(path).open("r", encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        return _parse_phone_table_rows(reader.fieldnames, reader, stop, first_row_number=2)
+
+
+def read_phone_xlsx(path, stop=None):
+    try:
+        import openpyxl
+    except ImportError as exc:
+        raise ValueError(
+            "خواندن فایل اکسل (.xlsx) در این نسخه فعال نیست. CSV UTF-8 بارگذاری کنید یا EXE را دوباره بسازید."
+        ) from exc
+    wb = openpyxl.load_workbook(Path(path), read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        iterator = ws.iter_rows(values_only=True)
+        header_row = next(iterator, None)
+        if not header_row:
+            raise ValueError("برگه اکسل خالی است.")
+        headers = [str(h or "").strip() for h in header_row]
+        if not any(headers):
+            raise ValueError("سطر عنوان (ستون‌ها) در اکسل پیدا نشد.")
+        dict_rows = []
+        for values in iterator:
+            if stop and stop.is_set():
+                raise RuntimeError("دریافت فایل متوقف شد.")
+            raw = {}
+            phone_val = ""
+            for ci, key in enumerate(headers):
+                if not key:
+                    continue
+                val = values[ci] if values and ci < len(values) else None
+                text = _excel_cell_text(val)
+                raw[key] = text
+                if key.strip().lower() == "phone":
+                    phone_val = text
+            if not phone_val.strip():
+                continue
+            dict_rows.append(raw)
+        return _parse_phone_table_rows(headers, dict_rows, stop, first_row_number=2)
+    finally:
+        wb.close()
+
+
+def read_phone_list(path, stop=None):
+    suffix = Path(path).suffix.lower()
+    if suffix == ".csv":
+        return read_phone_csv(path, stop)
+    if suffix in (".xlsx", ".xlsm"):
+        return read_phone_xlsx(path, stop)
+    raise ValueError("فرمت فایل پشتیبانی نمی‌شود؛ CSV یا XLSX (.xlsx) انتخاب کنید.")
 
 
 class DuplicateRecipientsError(ValueError):
@@ -763,7 +868,7 @@ class Application:
             self.preview = []
             self.preview_token = None
             self.preview_source = "phone_list"
-        rows = read_phone_csv(path, self.stop_event)
+        rows = read_phone_list(path, self.stop_event)
         with self.mutex:
             self.preview = rows
             self.preview_token = secrets.token_hex(16)
@@ -1289,7 +1394,7 @@ class Application:
             if imported:
                 recipient_keys += ("consent_status", "consent_at", "consent_source")
             if phone_list:
-                recipient_keys += ("phone", "first_name", "last_name", "peer_id")
+                recipient_keys += ("phone", "first_name", "last_name", "peer_id", "shakhis")
             def _campaign_recipient(r):
                 row = {k: r[k] for k in recipient_keys if k in r}
                 row.setdefault("status", "pending")
@@ -1508,7 +1613,6 @@ class Application:
                     label=f"{person['name']}" + (f" · ردیف {rank}" if rank else "")
                     if phone_list:
                         chat = self.open_chat_for_phone_contact(page, network, person, chats)
-                        chats = self.ensure_personal_tab(page, network, wait_list=False)
                     else:
                         chat = self.resolve_chat_row(
                             page, network, chats, person, search_name=None,
@@ -1518,20 +1622,23 @@ class Application:
                         actual=chat.locator(".peer-title").first.inner_text(timeout=3000)
                         if norm(actual)!=norm(person["name"]):
                             raise RuntimeError("نام مخاطب در ایتا با فهرست رضایت یکسان نیست؛ فهرست را بررسی کنید.")
-                    self.deliver_open_chat(page, network, person, send_key, chat, chats=chats)
+                    self.deliver_open_chat(
+                        page, network, person, send_key, chat,
+                        chats=None if phone_list else chats,
+                    )
                     self.log(f"{person['name']}: ثبت ارسال در رابط کاربری، {time.perf_counter()-start:.2f} ثانیه")
                     if phone_list:
-                        page.wait_for_timeout(1200)
+                        self._ensure_phone_list_add_screen(page, network)
+                        page.wait_for_timeout(600)
                 except Exception as exc:
                     if self._is_fatal_send_error(exc):
                         raise
                     self._record_skip(person, exc)
                     if phone_list:
                         try:
-                            self._dismiss_add_contact_overlay(page)
-                        except Exception:
-                            pass
-                    chats = self.ensure_personal_tab(page, network, wait_list=False)
+                            self._ensure_phone_list_add_screen(page, network)
+                        except Exception as nav_exc:
+                            self.log("بازگشت به صفحه افزودن مخاطب: " + str(nav_exc)[:120])
                     continue
             with self.mutex:
                 self.state["paused"] = False
@@ -1848,17 +1955,31 @@ class Application:
         popup = page.locator(".popup-container:visible")
         popup.first.wait_for(state="visible", timeout=12000)
         self._set_contenteditable(page, ".popup-container .input-field-name .input-field-input", first)
-        page.wait_for_timeout(120)
+        page.wait_for_timeout(150)
         if last:
             self._set_contenteditable(page, ".popup-container .input-field-last-name .input-field-input", last)
-            page.wait_for_timeout(120)
+            page.wait_for_timeout(150)
         suffix = phone_for_eitaa_contact_suffix(phone)
-        phone_el = page.locator(".popup-container .input-field-phone .input-field-input").first
-        phone_el.click(timeout=5000)
-        page.wait_for_timeout(120)
-        page.keyboard.press("End")
-        page.keyboard.type(suffix, delay=25)
-        page.wait_for_timeout(200)
+        filled = page.evaluate(
+            """([tail]) => {
+                const el = document.querySelector('.popup-container .input-field-phone .input-field-input');
+                if (!el) return false;
+                el.focus();
+                el.textContent = '+98' + tail;
+                el.dispatchEvent(new InputEvent('input', {bubbles: true, data: tail}));
+                el.dispatchEvent(new Event('change', {bubbles: true}));
+                el.dispatchEvent(new Event('blur', {bubbles: true }));
+                el.focus();
+                return true;
+            }""",
+            suffix,
+        )
+        if not filled:
+            phone_el = page.locator(".popup-container .input-field-phone .input-field-input").first
+            phone_el.click(timeout=5000)
+            page.keyboard.press("End")
+            page.keyboard.type(suffix, delay=25)
+        page.wait_for_timeout(350)
 
     def _click_add_contact_confirm(self, page):
         deadline = time.monotonic() + 12
@@ -1887,14 +2008,46 @@ class Application:
             return ""
 
     def _dismiss_add_contact_overlay(self, page):
+        if page.locator(".popup-container:visible").count() == 0:
+            return
         try:
             close = page.locator(".popup-container .popup-close:visible")
             if close.count() >= 1:
                 close.first.click(timeout=2000)
+                page.wait_for_timeout(250)
         except Exception:
             pass
-        page.keyboard.press("Escape")
-        page.wait_for_timeout(350)
+        if page.locator(".popup-container:visible").count() >= 1:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(350)
+
+    def _is_phone_new_chat_add_screen(self, page) -> bool:
+        return page.locator(
+            "button.contacts-add:visible, .contacts-add.is-visible:visible"
+        ).count() >= 1
+
+    def _ensure_phone_list_add_screen(self, page, network):
+        """Stay on «گفتگوی خصوصی جدید» for the next contact — do not return to main chat list."""
+        self.check(page, network)
+        self._dismiss_add_contact_overlay(page)
+        if self._is_phone_new_chat_add_screen(page):
+            self._phone_new_chat_ready = True
+            return
+        open_editor = page.locator(
+            'div.input-message-input[role="textbox"]:visible:not(.input-field-input-fake)'
+        )
+        if open_editor.count() >= 1:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(400)
+        if self._is_phone_new_chat_add_screen(page):
+            self._phone_new_chat_ready = True
+            return
+        tab = page.locator(TAB + ":visible")
+        if tab.count() == 1 and tab.get_attribute("aria-selected") != "true":
+            tab.click(timeout=8000)
+            page.wait_for_timeout(450)
+        self._phone_new_chat_ready = False
+        self._open_phone_new_private_chat(page)
 
     def _wait_add_contact_after_submit(self, page, network):
         deadline = time.monotonic() + 12
@@ -1955,6 +2108,9 @@ class Application:
         if not query:
             raise RuntimeError("عبارت جست‌وجو خالی است.")
         inp = page.locator(
+            ".new-chat .input-search-input:visible, "
+            ".new-chat .input-search .input-field-input:visible, "
+            ".sidebar-slider .input-search-input:visible, "
             ".input-search-input:visible, .input-search .input-field-input:visible, "
             "#input-field-2:visible"
         ).first
@@ -1963,7 +2119,11 @@ class Application:
         inp.fill("", timeout=3000)
         inp.fill(query, timeout=5000)
         page.wait_for_timeout(700)
-        target = page.locator("a.chatlist-chat[data-peer-id]")
+        target = page.locator(
+            ".new-chat a.chatlist-chat[data-peer-id], "
+            ".sidebar-slider a.chatlist-chat[data-peer-id], "
+            "a.chatlist-chat[data-peer-id]"
+        )
         deadline = time.monotonic() + 22
         while time.monotonic() < deadline:
             self.check(page, network)
@@ -1978,18 +2138,33 @@ class Application:
             page.wait_for_timeout(250)
         raise RuntimeError("مخاطب پس از افزودن در جست‌وجوی گفتگوی جدید دیده نشد.")
 
+    def _phone_list_chat_row(self, page, peer_id):
+        peer_id = str(peer_id)
+        for scope in (
+            f'.new-chat a.chatlist-chat[data-peer-id="{peer_id}"]',
+            f'a.chatlist-chat[data-peer-id="{peer_id}"]',
+        ):
+            row = page.locator(scope)
+            if row.count() >= 1:
+                return row.first
+        return page.locator(f'a.chatlist-chat[data-peer-id="{peer_id}"]').first
+
     def open_chat_for_phone_contact(self, page, network, person, chats):
         if person.get("peer_id"):
             proxy = dict(person)
             proxy["id"] = str(person["peer_id"])
+            row = self._phone_list_chat_row(page, proxy["id"])
+            if row.count() >= 1:
+                row.click(timeout=5000)
+                page.wait_for_timeout(400)
+                return row
             return self.resolve_chat_row(
                 page, network, chats, proxy, search_name=person.get("name"),
             )
         self.log(f"افزودن/باز کردن مخاطب برای {person.get('name')} · {person.get('phone') or person.get('id')}…")
-        chats = self.ensure_personal_tab(page, network)
-        page.wait_for_timeout(350)
-        self._open_phone_new_private_chat(page)
-        self._click_contacts_add_fab(page)
+        self._ensure_phone_list_add_screen(page, network)
+        if page.locator(".popup-container:visible").count() == 0:
+            self._click_contacts_add_fab(page)
         form_phone = phone_for_eitaa_form(person.get("phone") or person["id"])
         first = (person.get("first_name") or person.get("name") or "").strip()
         last = (person.get("last_name") or "").strip()
@@ -2022,9 +2197,10 @@ class Application:
         with self.mutex:
             self.save()
         self.log(f"شناسه ایتا ثبت شد: {peer_id} برای {person.get('name')}")
-        proxy = dict(person)
-        proxy["id"] = str(peer_id)
-        return self.resolve_chat_row(page, network, chats, proxy, search_name=person.get("name"))
+        chat_row = self._phone_list_chat_row(page, peer_id)
+        if chat_row.count() >= 1:
+            return chat_row
+        return row
 
     def _open_first_search_chat(self, page, network, query):
         self.check(page, network)

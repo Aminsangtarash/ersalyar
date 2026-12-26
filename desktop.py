@@ -409,7 +409,7 @@ class Window(QMainWindow):
         phone_row.addWidget(self.phone_sample_btn);phone_row.addWidget(self.phone_import_btn,1)
         rl.addLayout(phone_row)
         self.phone_csv_hint=label(
-            "ستون‌های phone و first_name (اختیاری last_name). به نام هر ردیف خودکار شمارهٔ شاخص (۱، ۲، …) اضافه می‌شود تا در جست‌وجوی ایتا تکراری نباشد. CSV UTF-8 ذخیره کنید.",
+            "فایل Excel (.xlsx) یا CSV UTF-8 — ستون phone؛ first_name، last_name و index (شاخص) اختیاری.",
             "sectionHint",
             True,
         )
@@ -629,7 +629,8 @@ class Window(QMainWindow):
         QMessageBox.information(
             self,
             "فایل نمونه",
-            "الگوی اکسل باز شد. پس از ویرایش، با «CSV UTF-8» ذخیره کنید و در برنامه بارگذاری کنید."
+            "الگوی اکسل باز شد. می‌توانید همان .xlsx را ویرایش کنید و مستقیم در برنامه بارگذاری کنید، "
+            "یا در صورت تمایل CSV UTF-8 ذخیره کنید."
             + extra,
         )
 
@@ -641,7 +642,12 @@ class Window(QMainWindow):
             return
         if not self.confirm_phone_list_disclaimer("بارگذاری لیست شماره"):
             return
-        path,_=QFileDialog.getOpenFileName(self,"بارگذاری لیست شماره (CSV)","","CSV (*.csv)")
+        path,_=QFileDialog.getOpenFileName(
+            self,
+            "بارگذاری لیست شماره",
+            "",
+            "Excel (*.xlsx);;CSV (*.csv);;Excel و CSV (*.xlsx *.csv)",
+        )
         if not path:
             return
         try:
