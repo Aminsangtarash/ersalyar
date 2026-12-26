@@ -1633,7 +1633,6 @@ class Application:
                     self.log(f"{person['name']}: ثبت ارسال در رابط کاربری، {time.perf_counter()-start:.2f} ثانیه")
                     if phone_list:
                         self._ensure_phone_list_add_screen(page, network)
-                        page.wait_for_timeout(600)
                 except Exception as exc:
                     if self._is_fatal_send_error(exc):
                         raise
@@ -2530,8 +2529,9 @@ class Application:
         peer_id = editor.get_attribute("data-peer-id") or ""
         last_error = "کادر واقعی پیام به مقدار موردنظر نرسید."
         fill_timeout = min(15000, 5000 + len(value) // 8)
-        verify_deadline = min(12.0, 3.0 + len(value) / 280)
-        for attempt in range(3):
+        phone_list = (self.state or {}).get("source") == "phone_list"
+        verify_deadline = 1.2 if phone_list else min(12.0, 3.0 + len(value) / 280)
+        for attempt in range(1 if phone_list else 3):
             self.check(page, network)
             if editor.count() != 1:
                 raise RuntimeError("کادر گیرنده تغییر کرد؛ هیچ پیام جدیدی ارسال نشد.")
@@ -2587,80 +2587,149 @@ class Application:
                 page.wait_for_timeout(120)
         raise RuntimeError("آماده‌سازی کادر پیام ناموفق بود؛ بدون ارسال متوقف شد: " + last_error[:250])
 
-    def click_composer_send(self, page, editor, send_key):
+    def _prime_composer_for_send(self, page, editor):
         try:
-            editor.click(timeout=1500, force=True)
+            editor.click(timeout=2000, force=True)
         except Exception:
             pass
-        box = page.evaluate("""() => {
-            const vis = (el) => {
-                const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-                return r.width > 8 && r.height > 8 && s.display !== 'none' && s.visibility !== 'hidden';
-            };
-            const root = document.querySelector('.chat-input')
-                || document.querySelector('.new-message-wrapper')
-                || document.querySelector('.middle-column-footer');
-            if (!root) return null;
-            const btns = [...root.querySelectorAll('button.btn-send, button.send, .btn-circle.btn-send')]
-                .filter(b => vis(b) && !b.classList.contains('edit'));
-            const btn = btns.find(b => !b.disabled) || btns[btns.length - 1];
-            if (!btn || btn.disabled) return null;
-            const r = btn.getBoundingClientRect();
-            return {x: r.x + r.width / 2, y: r.y + r.height / 2};
-        }""")
-        if box:
-            page.mouse.click(box["x"], box["y"])
-            return "mouse"
-        send = page.locator(
-            ".chat-input button.btn-send:not(.edit), "
-            ".new-message-wrapper button.btn-send:not(.edit), "
-            ".middle-column-footer button.btn-send:not(.edit)"
+        page.evaluate(
+            """() => {
+                const vis = (el) => {
+                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                    return r.width > 6 && r.height > 6 && s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                let el = document.activeElement;
+                if (!el || !el.isContentEditable) {
+                    el = [...document.querySelectorAll(
+                        'div.input-message-input[role="textbox"]:not(.input-field-input-fake)'
+                    )].find(vis);
+                }
+                if (!el) return;
+                el.focus();
+                el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+            }"""
         )
-        if send.count():
-            send.last.click(timeout=2000, force=True)
-            return "click"
-        editor.press(send_key)
+        page.wait_for_timeout(150)
+
+    def _eitaa_send_button_state(self, page):
+        return page.evaluate(
+            """() => {
+                const vis = (el) => {
+                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                    return r.width > 8 && r.height > 8 && s.display !== 'none'
+                        && s.visibility !== 'hidden' && Number(s.opacity) > 0.05;
+                };
+                const btn = [
+                    ...document.querySelectorAll(
+                        'button.btn-icon.rp.btn-circle.btn-send, button.btn-circle.btn-send.animated-button-icon'
+                    ),
+                ].find(vis);
+                if (!btn) return {found: false};
+                const r = btn.getBoundingClientRect();
+                const base = {found: true, x: r.x + r.width / 2, y: r.y + r.height / 2,
+                    disabled: !!(btn.disabled || btn.classList.contains('disabled'))};
+                const sendIco = btn.querySelector('[data-icon="send"], .btn-send-icon-send');
+                const micIco = btn.querySelector('[data-icon="microphone_filled"], .btn-send-icon-record');
+                const iconOn = (el) => {
+                    if (!el) return false;
+                    const s = getComputedStyle(el);
+                    return s.display !== 'none' && s.visibility !== 'hidden'
+                        && parseFloat(s.opacity || '1') > 0.12;
+                };
+                const sendMode = btn.classList.contains('send') && !btn.classList.contains('record')
+                    || iconOn(sendIco) && !iconOn(micIco);
+                return { ...base, sendMode };
+            }"""
+        )
+
+    def _click_eitaa_send_button(self, page):
+        return page.evaluate(
+            """() => {
+                const vis = (el) => {
+                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                    return r.width > 8 && r.height > 8 && s.display !== 'none'
+                        && s.visibility !== 'hidden';
+                };
+                const btn = [
+                    ...document.querySelectorAll(
+                        'button.btn-icon.rp.btn-circle.btn-send.send, '
+                        + 'button.btn-circle.btn-send.send, '
+                        + 'button.btn-circle.btn-send'
+                    ),
+                ].find(vis);
+                if (!btn) return false;
+                btn.click();
+                return true;
+            }"""
+        )
+
+    def click_composer_send(self, page, editor, send_key):
+        loc = page.locator(
+            "button.btn-icon.rp.btn-circle.btn-send.send, "
+            "button.btn-circle.btn-send.send, "
+            "button.btn-icon.rp.btn-circle.btn-send"
+        )
+        if loc.count() >= 1:
+            loc.first.click(timeout=2500, force=True)
+            return "eitaa-send-btn"
+        if self._click_eitaa_send_button(page):
+            return "eitaa-send-js"
+        state = self._eitaa_send_button_state(page) or {}
+        if state.get("found"):
+            page.mouse.click(state["x"], state["y"])
+            return "mouse"
+        if send_key == "Control+Enter":
+            page.keyboard.press("Control+Enter")
+        else:
+            page.keyboard.press("Enter")
         return "key"
 
     def wait_submit(self, page, editor, network, timeout=6, before=None, *, phone_list=False):
-        deadline = time.monotonic() + max(6, timeout)
+        deadline = time.monotonic() + max(2.5, min(timeout, 5 if phone_list else timeout))
         while time.monotonic() < deadline:
             self.check(page, network)
-            cleared = editor.count() == 1 and not norm(editor.inner_text(timeout=1000))
-            if cleared:
-                if before is not None:
-                    snap = self.outgoing_snapshot(page)
-                    newer = (snap.get("n", 0) > (before or {}).get("n", 0)) or (
-                        snap.get("mid") and snap.get("mid") != (before or {}).get("mid")
-                    )
-                    if newer or phone_list:
-                        return
-                else:
-                    page.wait_for_timeout(500)
-                    self.check(page, network)
-                    if editor.count() == 1 and not norm(editor.inner_text(timeout=1000)):
-                        return
-            page.wait_for_timeout(100)
+            try:
+                empty = editor.count() != 1 or not norm(editor.inner_text(timeout=600))
+            except Exception:
+                empty = True
+            if empty:
+                return
+            snap = self.outgoing_snapshot(page)
+            if before is not None:
+                newer = (snap.get("n", 0) > (before or {}).get("n", 0)) or (
+                    snap.get("mid") and snap.get("mid") != (before or {}).get("mid")
+                )
+                if newer:
+                    return
+            page.wait_for_timeout(80)
         raise RuntimeError("پیام در گفتگو دیده نشد؛ احتمالاً فقط پیش‌نویس مانده است.")
 
     def submit_composer_text(self, page, editor, send_key, network, *, phone_list=False):
         before = self.outgoing_snapshot(page)
         last = None
-        for attempt in range(3):
+        tries = 1 if phone_list else 3
+        for attempt in range(tries):
             self.check(page, network)
             try:
+                if attempt and editor.count() != 1:
+                    fallback = page.locator(
+                        ".chat-input .input-message-input[role='textbox']:not(.input-field-input-fake)"
+                    )
+                    if fallback.count() >= 1:
+                        editor = fallback.first
                 how = self.click_composer_send(page, editor, send_key)
-                wait_for = min(20, max(10, 8 + len((self.state or {}).get("message") or "") // 200))
+                wait_for = 3.5 if phone_list else min(20, max(10, 8 + len((self.state or {}).get("message") or "") // 200))
                 self.wait_submit(
                     page, editor, network, timeout=wait_for, before=before, phone_list=phone_list
                 )
                 return how
             except Exception as exc:
                 last = exc
-                if attempt < 2 and editor.count() == 1:
+                if attempt < tries - 1 and editor.count() == 1:
                     try:
                         if norm(editor.inner_text(timeout=800)):
-                            page.wait_for_timeout(280)
+                            page.wait_for_timeout(200)
                             continue
                     except Exception:
                         pass
