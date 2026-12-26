@@ -19,7 +19,7 @@ function generate_code(): string
 function issue_license_token(string $licenseId, string $installId, string $status, array $cfg): string
 {
     $now = time();
-    $ttl = 900;
+    $ttl = 86400;
     return jwt_encode_hs256([
         'iss' => 'eitaa-sender-license',
         'sub' => $licenseId,

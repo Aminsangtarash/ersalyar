@@ -19,6 +19,24 @@ function api_error(string $message, int $code = 400): void
     api_json(['detail' => $message], $code);
 }
 
+function redeem_resume_license(PDO $pdo, array $row, string $installId): ?string
+{
+    $licenseId = trim($row['license_id'] ?? '');
+    if ($licenseId === '') {
+        return null;
+    }
+    if (($row['redeemed_by_install_id'] ?? '') !== $installId) {
+        return null;
+    }
+    $lic = $pdo->prepare('SELECT status, install_id FROM licenses WHERE id = ?');
+    $lic->execute([$licenseId]);
+    $licRow = $lic->fetch(PDO::FETCH_ASSOC);
+    if (!$licRow || $licRow['install_id'] !== $installId || $licRow['status'] !== 'pending_bind') {
+        return null;
+    }
+    return $licenseId;
+}
+
 function api_redeem(PDO $pdo, array $cfg, array $body): void
 {
     $installId = trim($body['install_id'] ?? '');
@@ -28,20 +46,47 @@ function api_redeem(PDO $pdo, array $cfg, array $body): void
     $hash = hash_code($body['code'] ?? '', $cfg['key_pepper']);
     $pdo->beginTransaction();
     try {
-        $stmt = $pdo->prepare('SELECT id, status FROM activation_keys WHERE code_hash = ?');
+        $stmt = $pdo->prepare(
+            'SELECT id, status, redeemed_by_install_id, license_id FROM activation_keys WHERE code_hash = ?'
+        );
         $stmt->execute([$hash]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        if (!$row || $row['status'] !== 'unused') {
+        if (!$row) {
+            $pdo->rollBack();
+            api_error(INVALID_KEY_MSG);
+        }
+        $status = $row['status'];
+        if ($status === 'redeemed') {
+            $licenseId = redeem_resume_license($pdo, $row, $installId);
+            if ($licenseId) {
+                $pdo->commit();
+                $token = issue_license_token($licenseId, $installId, 'pending_bind', $cfg);
+                api_json(['license_id' => $licenseId, 'license_token' => $token, 'status' => 'pending_bind']);
+            }
+            $pdo->rollBack();
+            api_error(INVALID_KEY_MSG);
+        }
+        if ($status === 'pending_bind') {
+            $licenseId = redeem_resume_license($pdo, $row, $installId);
+            if (!$licenseId) {
+                $pdo->rollBack();
+                api_error(INVALID_KEY_MSG);
+            }
+            $pdo->commit();
+            $token = issue_license_token($licenseId, $installId, 'pending_bind', $cfg);
+            api_json(['license_id' => $licenseId, 'license_token' => $token, 'status' => 'pending_bind']);
+        }
+        if ($status !== 'unused') {
             $pdo->rollBack();
             api_error(INVALID_KEY_MSG);
         }
         $licenseId = uuid_v4();
         $now = utc_now();
         $upd = $pdo->prepare(
-            'UPDATE activation_keys SET status = "redeemed", redeemed_at = ?, redeemed_by_install_id = ?, license_id = ?
+            'UPDATE activation_keys SET status = "pending_bind", redeemed_by_install_id = ?, license_id = ?
              WHERE id = ? AND status = "unused"'
         );
-        $upd->execute([$now, $installId, $licenseId, $row['id']]);
+        $upd->execute([$installId, $licenseId, $row['id']]);
         if ($upd->rowCount() !== 1) {
             $pdo->rollBack();
             api_error(INVALID_KEY_MSG);
@@ -60,6 +105,43 @@ function api_redeem(PDO $pdo, array $cfg, array $body): void
     }
 }
 
+function mark_key_redeemed_after_bind(PDO $pdo, string $licenseId): void
+{
+    $now = utc_now();
+    $pdo->prepare(
+        'UPDATE activation_keys SET status = "redeemed", redeemed_at = COALESCE(redeemed_at, ?)
+         WHERE license_id = ? AND status IN ("pending_bind", "unused")'
+    )->execute([$now, $licenseId]);
+}
+
+function resolve_bind_license_id(PDO $pdo, array $cfg, array $body, string $installId): string
+{
+    $token = trim($body['license_token'] ?? '');
+    if ($token !== '') {
+        try {
+            $claims = jwt_decode_hs256($token, $cfg['jwt_secret'], 'eitaa-sender-license');
+            $licenseId = (string) ($claims['sub'] ?? '');
+            if ($licenseId === '' || ($claims['install_id'] ?? '') !== $installId) {
+                api_error('توکن با این دستگاه سازگار نیست.');
+            }
+            return $licenseId;
+        } catch (Throwable $e) {
+            // ادامه با license_id برای لایسنس‌های pending_bind همین دستگاه
+        }
+    }
+    $licenseId = trim($body['license_id'] ?? '');
+    if ($licenseId === '') {
+        api_error('توکن لایسنس نامعتبر یا منقضی شده است؛ کلید را دوباره فعال کنید یا اتصال را تکرار کنید.');
+    }
+    $stmt = $pdo->prepare('SELECT install_id, status FROM licenses WHERE id = ?');
+    $stmt->execute([$licenseId]);
+    $lic = $stmt->fetch(PDO::FETCH_ASSOC);
+    if (!$lic || $lic['install_id'] !== $installId || $lic['status'] !== 'pending_bind') {
+        api_error('اتصال لایسنس با این دستگاه ممکن نیست؛ کلید را دوباره فعال کنید.');
+    }
+    return $licenseId;
+}
+
 function api_bind(PDO $pdo, array $cfg, array $body): void
 {
     $installId = trim($body['install_id'] ?? '');
@@ -67,15 +149,7 @@ function api_bind(PDO $pdo, array $cfg, array $body): void
     if ($installId === '' || $subject === '') {
         api_error('درخواست نامعتبر است.');
     }
-    try {
-        $claims = jwt_decode_hs256($body['license_token'] ?? '', $cfg['jwt_secret'], 'eitaa-sender-license');
-    } catch (Throwable $e) {
-        api_error('توکن لایسنس نامعتبر یا منقضی شده است.');
-    }
-    $licenseId = (string) ($claims['sub'] ?? '');
-    if (($claims['install_id'] ?? '') !== $installId) {
-        api_error('توکن با این دستگاه سازگار نیست.');
-    }
+    $licenseId = resolve_bind_license_id($pdo, $cfg, $body, $installId);
     $status = bind_license($pdo, $licenseId, $installId, $subject);
     $messages = [
         'active' => 'حساب به لایسنس متصل شد.',
@@ -119,6 +193,7 @@ function bind_license(PDO $pdo, string $licenseId, string $installId, string $su
     );
     $upd->execute([$subject, $now, $now, $licenseId]);
     if ($upd->rowCount() === 1) {
+        mark_key_redeemed_after_bind($pdo, $licenseId);
         return 'active';
     }
     $stmt->execute([$licenseId]);

@@ -5,6 +5,7 @@ import secrets
 from pathlib import Path
 
 from core import APP, PROFILE, Application, atomic_json, read_json
+from licensing.dpapi import decode_protected, encode_protected
 
 
 def _blank_license_fields():
@@ -12,6 +13,7 @@ def _blank_license_fields():
         "license_id": None,
         "license_status": "",
         "bound_eitaa_subject": None,
+        "license_pending_token_protected": None,
     }
 
 
@@ -97,6 +99,27 @@ class AccountStore:
         if bound_eitaa_subject is not None:
             row["bound_eitaa_subject"] = bound_eitaa_subject
         self.save()
+
+    def set_pending_license_token(self, account_id: str, token: str | None) -> None:
+        row = self.row(account_id)
+        raw = (token or "").strip()
+        row["license_pending_token_protected"] = (
+            encode_protected(raw.encode("utf-8")) if raw else None
+        )
+        self.save()
+
+    def get_pending_license_token(self, account_id: str | None = None) -> str | None:
+        row = self.row(account_id)
+        blob = row.get("license_pending_token_protected")
+        if not isinstance(blob, str) or not blob.strip():
+            return None
+        try:
+            return decode_protected(blob.strip()).decode("utf-8")
+        except Exception:
+            return None
+
+    def clear_pending_license_token(self, account_id: str | None = None) -> None:
+        self.set_pending_license_token(account_id or self.current, None)
 
     def attach_license(self, account_id: str, license_id: str, license_status: str = "pending_bind"):
         if not re.fullmatch(r"[0-9a-f-]{36}", license_id):

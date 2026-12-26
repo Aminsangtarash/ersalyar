@@ -17,6 +17,7 @@ require __DIR__ . '/lib/security.php';
 require __DIR__ . '/lib/jwt.php';
 require __DIR__ . '/lib/api.php';
 require __DIR__ . '/lib/panel.php';
+require __DIR__ . '/lib/admin_data.php';
 
 $pdo = db_connect($cfg);
 
@@ -40,6 +41,10 @@ if ($method === 'POST' && str_starts_with($uri, '/v1/')) {
     }
 }
 
+if ($uri === '/' && $method === 'GET') {
+    header('Location: https://kimva.ir', true, 302);
+    exit;
+}
 if ($uri === '/health') {
     api_json(['ok' => true]);
 }
@@ -62,7 +67,15 @@ if ($uri === '/admin' && $method === 'GET') {
     if (!admin_ok()) {
         html(panel_login($base));
     }
-    html(panel_dashboard(recent_keys($pdo), key_stats($pdo), $base));
+    $q = trim((string) ($_GET['q'] ?? ''));
+    $flash = '';
+    if (isset($_GET['released']) && $_GET['released'] === '1') {
+        $flash = 'کلید آزاد شد؛ مشتری می‌تواند دوباره همان کلید را وارد کند.';
+    }
+    if (isset($_GET['release_err'])) {
+        $flash = 'آزادسازی انجام نشد (فقط کلیدهای در انتظار ورود).';
+    }
+    html(panel_dashboard(recent_keys($pdo, $q), key_stats($pdo), binding_count($pdo), $base, $q, $flash));
 }
 if ($uri === '/admin/login' && $method === 'POST') {
     $pass = (string) ($_POST['password'] ?? '');
@@ -85,6 +98,12 @@ if ($uri === '/admin/create' && $method === 'POST') {
     $_SESSION['last_codes'] = $codes;
     $_SESSION['last_note'] = $note;
     redirect('/admin/codes');
+}
+if ($uri === '/admin/release' && $method === 'POST') {
+    require_admin();
+    $licenseId = trim((string) ($_POST['license_id'] ?? ''));
+    $ok = release_pending_key($pdo, $licenseId);
+    redirect($ok ? '/admin?released=1' : '/admin?release_err=1');
 }
 if ($uri === '/admin/codes' && $method === 'GET') {
     require_admin();
@@ -125,25 +144,6 @@ function html(string $content): void
     header('Content-Type: text/html; charset=utf-8');
     echo $content;
     exit;
-}
-
-function recent_keys(PDO $pdo): array
-{
-    return $pdo->query(
-        'SELECT status, note, created_at, redeemed_at, license_id FROM activation_keys ORDER BY created_at DESC LIMIT 40'
-    )->fetchAll(PDO::FETCH_ASSOC);
-}
-
-function key_stats(PDO $pdo): array
-{
-    $stats = ['total' => 0, 'unused' => 0, 'redeemed' => 0];
-    foreach ($pdo->query('SELECT status, COUNT(*) c FROM activation_keys GROUP BY status') as $row) {
-        $stats['total'] += (int) $row['c'];
-        if (isset($stats[$row['status']])) {
-            $stats[$row['status']] = (int) $row['c'];
-        }
-    }
-    return $stats;
 }
 
 function create_keys(PDO $pdo, array $cfg, int $count, string $note): array

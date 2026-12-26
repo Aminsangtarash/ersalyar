@@ -15,6 +15,8 @@ a = Analysis(
     datas=[
         (str(ROOT / "app.ico"), "."),
         (str(ROOT / "fonts"), "fonts"),
+        (str(ROOT / "phone-list-template.xlsx"), "."),
+        (str(ROOT / "phone-list-template.csv"), "."),
     ]
     + _playwright_datas,
     hiddenimports=[

@@ -32,11 +32,7 @@ if errorlevel 1 exit /b 1
 if errorlevel 1 exit /b 1
 
 echo Building one-file executable...
-"%VPY%" -m PyInstaller --noconfirm --clean ^
-  --distpath "%DIST%" ^
-  --workpath "%WORK%" ^
-  --specpath "%ROOT%" ^
-  "%SPEC%"
+"%VPY%" -m PyInstaller --noconfirm --clean --distpath "%DIST%" --workpath "%WORK%" "%SPEC%"
 if errorlevel 1 exit /b 1
 
 if not exist "%DIST%\EitaaSenderDesktop.exe" (
@@ -44,7 +40,10 @@ if not exist "%DIST%\EitaaSenderDesktop.exe" (
     exit /b 1
 )
 
+copy /y "%DIST%\EitaaSenderDesktop.exe" "%ROOT%EitaaSenderDesktop.exe" >nul
+
 echo.
 echo Release artifact: %DIST%\EitaaSenderDesktop.exe
+echo Copy also at: %ROOT%EitaaSenderDesktop.exe
 echo Ship to customers: EitaaSenderDesktop.exe + README_FA.txt only (no .py files).
 exit /b 0

@@ -32,6 +32,26 @@ MAX_IMAGE = 8 * 1024 * 1024
 MAX_MEDIA = 100 * 1024 * 1024
 MEDIA_EXTENSIONS = {"image": {".png", ".jpg", ".jpeg", ".webp"}, "video": {".mp4", ".webm", ".mov", ".mkv"}, "audio": {".mp3", ".m4a", ".aac", ".wav", ".ogg", ".opus", ".flac"}}
 MEDIA_LABELS = {"image": "تصویر", "video": "ویدیو", "audio": "فایل صوتی"}
+DEFAULT_OPT_OUT_TOKEN = "12"
+OPT_OUT_FOOTER_PREFIX = "برای لغو "
+
+
+def opt_out_footer_suffix(token: str) -> str:
+    t = digits_to_ascii((token or "").strip()) or DEFAULT_OPT_OUT_TOKEN
+    return f"{OPT_OUT_FOOTER_PREFIX}{t} را ارسال کنید."
+
+
+def compose_message_with_opt_out(body: str, token: str, append_footer: bool) -> str:
+    body = (body or "").strip()
+    if not append_footer:
+        return body
+    suffix = opt_out_footer_suffix(token)
+    inline = f"\n\n{suffix}"
+    if suffix in body or inline.strip() in body:
+        return body
+    return f"{body}{inline}" if body else suffix
+
+
 PERSONAL_FILTER_ID = "10"
 TAB = f'[role="tab"][data-filter-id="{PERSONAL_FILTER_ID}"]'
 CHAT_LIST = 'ul[aria-label="Chats: شخصی"]:visible'
@@ -320,6 +340,9 @@ def normalize_phone(raw):
         raise ValueError("شماره تلفن خالی است.")
     if digits.startswith("00"):
         digits = digits[2:]
+    # اکسل اغلب صفر ابتدای ۰۹… را حذف می‌کند؛ ۹۱۲… → ۰۹۱۲… — اگر قبلاً ۹۸ (کد ایران) باشد دست نزن.
+    if not digits.startswith("98") and digits.startswith("9"):
+        digits = "0" + digits
     if len(digits) == 10 and digits.startswith("9"):
         digits = "98" + digits
     elif len(digits) == 11 and digits.startswith("09"):
@@ -497,7 +520,7 @@ class Application:
     def read_blocklist(self):
         path = self.blocklist_path()
         if not path.exists():
-            return {"opt_out_token": "", "blocked": {}}
+            return {"opt_out_token": "", "opt_out_append_footer": True, "blocked": {}}
         raw = read_json(path)
         blocked = raw.get("blocked") or {}
         if isinstance(blocked, list):
@@ -507,9 +530,14 @@ class Application:
         else:
             blocked = {}
         token = digits_to_ascii(str(raw.get("opt_out_token") or "").strip())
-        if token and not re.fullmatch(r"\d{1,4}", token):
+        if token and not re.fullmatch(r"\d{2,4}", token):
             token = ""
-        return {"opt_out_token": token, "blocked": blocked}
+        append_footer = raw.get("opt_out_append_footer")
+        if append_footer is None:
+            append_footer = True
+        else:
+            append_footer = bool(append_footer)
+        return {"opt_out_token": token, "opt_out_append_footer": append_footer, "blocked": blocked}
 
     def write_blocklist(self, doc):
         atomic_json(self.blocklist_path(), doc)
@@ -536,15 +564,39 @@ class Application:
     def opt_out_token(self):
         return self.read_blocklist().get("opt_out_token") or ""
 
+    def effective_opt_out_token(self):
+        token = digits_to_ascii((self.opt_out_token() or "").strip())
+        if token and re.fullmatch(r"\d{2,4}", token):
+            return token
+        return DEFAULT_OPT_OUT_TOKEN
+
+    def opt_out_append_footer(self) -> bool:
+        return bool(self.read_blocklist().get("opt_out_append_footer", True))
+
+    def set_opt_out_append_footer(self, enabled: bool) -> None:
+        with self.mutex:
+            doc = self.read_blocklist()
+            doc["opt_out_append_footer"] = bool(enabled)
+            self.write_blocklist(doc)
+        self.log("متن لغو در پیام " + ("فعال شد." if enabled else "غیرفعال شد."))
+
     def set_opt_out_token(self, token):
         token = digits_to_ascii((token or "").strip())
-        if token and not re.fullmatch(r"\d{1,4}", token):
-            raise ValueError("شاخص انصراف باید ۱ تا ۴ رقم باشد (فقط عدد).")
+        if token and not re.fullmatch(r"\d{2,4}", token):
+            raise ValueError("کد لغو باید ۲ تا ۴ رقم باشد (خالی = پیش‌فرض «۱۲»).")
         with self.mutex:
             doc = self.read_blocklist()
             doc["opt_out_token"] = token
             self.write_blocklist(doc)
-        self.log("شاخص انصراف " + (f"«{token}» تنظیم شد." if token else "خاموش شد."))
+        shown = token or DEFAULT_OPT_OUT_TOKEN
+        self.log("کد لغو «" + shown + ("» (پیش‌فرض)" if not token else "»") + " تنظیم شد.")
+
+    def message_for_send(self, text: str) -> str:
+        return compose_message_with_opt_out(
+            text,
+            self.effective_opt_out_token(),
+            self.opt_out_append_footer(),
+        )
 
     def is_peer_blocked(self, peer_id):
         return str(peer_id) in self.read_blocklist()["blocked"]
@@ -627,9 +679,7 @@ class Application:
             (self.state or {}).get("source") == "phone_list" and self.is_peer_blocked(str(person["id"]))
         ):
             raise RuntimeError(f"مخاطب در لیست مسدودی برنامه است: {person.get('name') or pid}")
-        token = self.opt_out_token()
-        if not token:
-            return
+        token = self.effective_opt_out_token()
         last = self.last_visible_chat_message(page)
         if self.message_is_opt_out_token(last, token):
             self.block_peer(pid, person.get("name"), reason="opt_out", note=last[:80])
@@ -671,7 +721,9 @@ class Application:
                     "state":state,"logs":list(self.logs),"manual":dict(self.manual_prompt) if self.manual_prompt else None,
                     "login_ready":self.login_ready,
                     "blocked_ids": list(blocked_ids), "blocked": self.blocked_rows(),
-                    "opt_out_token": bl.get("opt_out_token") or ""}
+                    "opt_out_token": bl.get("opt_out_token") or "",
+                    "opt_out_token_effective": self.effective_opt_out_token(),
+                    "opt_out_append_footer": bl.get("opt_out_append_footer", True)}
 
     def import_consent(self,path):
         with self.mutex:
@@ -700,7 +752,7 @@ class Application:
             if not token or token!=self.preview_token:raise ValueError("پیش‌نمایش تغییر کرده است.")
             return [r["id"] for r in self.preview]
 
-    def ensure_license_allowed(self):
+    def ensure_license_allowed(self, *, allow_pending_bind=False):
         client = self.license_client
         if client is None or not client.enforce:
             return
@@ -712,6 +764,8 @@ class Application:
         if state == "need_key":
             raise ValueError("برای این حساب کلید فعال‌سازی یکبارمصرف لازم است.")
         if state == "need_bind":
+            if allow_pending_bind:
+                return
             raise ValueError("پس از فعال‌سازی، وارد حساب ایتا شوید تا لایسنس متصل شود.")
         if state == "identity_mismatch":
             raise ValueError("اکانت ایتا عوض شده است؛ کلید فعال‌سازی جدید لازم است.")
@@ -745,28 +799,30 @@ class Application:
         client = self.license_client
         if client is None or not client.enforce or not self.license_id:
             return
-        if self.bound_eitaa_subject and client.current_state(self.account_id) == "allowed":
-            self.verify_bound_identity(page)
-            return
         subject = self.resolve_signed_in_subject(page)
-        if self.bound_eitaa_subject and str(self.bound_eitaa_subject) == subject:
+        state = client.current_state(self.account_id)
+        if state == "allowed":
+            if self.bound_eitaa_subject and str(self.bound_eitaa_subject) == subject:
+                self.verify_bound_identity(page)
+                return
+            if self.on_license_bound:
+                self.on_license_bound(subject, self.license_id)
             return
         token = None
         if self.license_token_provider:
             token = self.license_token_provider()
         if not token:
-            token = client.consume_pending_token()
-        if not token:
-            raise RuntimeError("توکن لایسنس برای اتصال حساب در دسترس نیست؛ کلید را دوباره فعال کنید.")
-        result = client.bind(token, subject)
+            token = client.peek_pending_token()
+        result = client.bind(token, subject, license_id=self.license_id)
         bound = result.get("bound_eitaa_subject") or subject
         self.bound_eitaa_subject = bound
+        client.clear_pending_token()
         client.account_states[self.account_id] = "allowed"
         if self.on_license_bound:
             self.on_license_bound(bound, result.get("license_id") or self.license_id)
 
-    def begin(self, name, job):
-        self.ensure_license_allowed()
+    def begin(self, name, job, *, allow_pending_bind=False):
+        self.ensure_license_allowed(allow_pending_bind=allow_pending_bind)
         with self.mutex:
             if self.busy:
                 raise ValueError("عملیات دیگری در حال اجراست.")

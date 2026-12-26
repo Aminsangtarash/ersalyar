@@ -13,18 +13,33 @@ from pathlib import Path
 try:
     from PySide6.QtCore import Qt, QTimer, QSize, QLockFile, QUrl
     from PySide6.QtGui import QFont, QFontDatabase, QIcon, QPixmap, QColor, QTextOption, QDesktopServices
-    from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QFrame,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QComboBox,QSpinBox,QPlainTextEdit,QListWidget,QListWidgetItem,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,QFileDialog,QInputDialog,QMessageBox,QScrollArea,QSizePolicy,QButtonGroup,QRadioButton,QLineEdit,QProgressBar,QDialog)
+    from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QFrame,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QComboBox,QSpinBox,QPlainTextEdit,QListWidget,QListWidgetItem,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,QFileDialog,QInputDialog,QMessageBox,QScrollArea,QSizePolicy,QButtonGroup,QRadioButton,QLineEdit,QProgressBar,QDialog,QCheckBox)
     QT_API = "PySide6"
 except ImportError:
     # Compatibility fallback used for local Linux UI validation; Windows setup installs PySide6.
     from PySide2.QtCore import Qt, QTimer, QSize, QLockFile, QUrl
     from PySide2.QtGui import QFont, QFontDatabase, QIcon, QPixmap, QColor, QTextOption, QDesktopServices
-    from PySide2.QtWidgets import (QApplication,QMainWindow,QWidget,QFrame,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QComboBox,QSpinBox,QPlainTextEdit,QListWidget,QListWidgetItem,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,QFileDialog,QInputDialog,QMessageBox,QScrollArea,QSizePolicy,QButtonGroup,QRadioButton,QLineEdit,QProgressBar,QDialog)
+    from PySide2.QtWidgets import (QApplication,QMainWindow,QWidget,QFrame,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QComboBox,QSpinBox,QPlainTextEdit,QListWidget,QListWidgetItem,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,QFileDialog,QInputDialog,QMessageBox,QScrollArea,QSizePolicy,QButtonGroup,QRadioButton,QLineEdit,QProgressBar,QDialog,QCheckBox)
     QT_API = "PySide2"
 
 from accounts import AccountStore
-from core import APP, MAX_RECIPIENTS, MAX_RANGE_SIZE, MAX_RANGE_END, PAGE_SIZE, MAX_IMAGE, MAX_MEDIA, MEDIA_LABELS, media_info, read_json, DuplicateRecipientsError
+from core import (
+    APP,
+    DEFAULT_OPT_OUT_TOKEN,
+    MAX_RECIPIENTS,
+    MAX_RANGE_SIZE,
+    MAX_RANGE_END,
+    PAGE_SIZE,
+    MAX_IMAGE,
+    MAX_MEDIA,
+    MEDIA_LABELS,
+    media_info,
+    opt_out_footer_suffix,
+    read_json,
+    DuplicateRecipientsError,
+)
 from licensing.client import LicenseAPIError, LicenseClient, LicenseOfflineError
+from licensing.config import API_BASE
 
 RESOURCES = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 STATUS_LABEL = {"pending":"در انتظار", "sending":"در حال ارسال", "submitted":"ثبت ارسال", "unknown":"نامشخص", "cancelled":"لغو شده"}
@@ -131,6 +146,7 @@ class Window(QMainWindow):
         self.resize(1250,890);self.setMinimumSize(850,640)
         self.build()
         self.reload_accounts()
+        self.sync_opt_out_from_engine()
         self.refresh()
         self.timer=QTimer(self);self.timer.timeout.connect(self.refresh);self.timer.start(550)
         QTimer.singleShot(0, self.run_license_validate)
@@ -142,11 +158,22 @@ class Window(QMainWindow):
             license_status="active",
             bound_eitaa_subject=subject,
         )
+        self.store.clear_pending_license_token(self.active_account_id)
+        self.license.clear_pending_token()
         self.license.account_states[str(self.active_account_id)] = "allowed"
         self.run_license_validate()
 
     def _license_token_provider(self):
-        return self.license.consume_pending_token()
+        stored = self.store.get_pending_license_token(self.active_account_id)
+        if stored:
+            return stored
+        return self.license.peek_pending_token()
+
+    def _save_license_token_from_redeem(self, account_id: str, result: dict) -> None:
+        token = result.get("license_token")
+        if isinstance(token, str) and token.strip():
+            self.store.set_pending_license_token(account_id, token.strip())
+            self.license._pending_token = token.strip()
 
     def rebuild_engine(self):
         self.engine = self.store.engine(
@@ -182,15 +209,22 @@ class Window(QMainWindow):
             self.license_banner.hide()
             return
         if self.license.offline:
+            extra = self.license.last_connect_error or self.license.api_base
             self.license_banner.setText(
-                "اینترنت متصل نیست. برای فعال‌سازی و استفاده از برنامه اتصال را برقرار کنید و «تلاش مجدد» را بزنید."
+                "به سرور لایسنس وصل نشد (لزوماً به‌خاطر قطع اینترنت نیست). "
+                "کنار EXE فایل license_api.txt با آدرس https://دامنه-لایسنس باشد، یا برنامه را دوباره با آدرس درست build کنید. "
+                f"({extra}) سپس «تلاش مجدد»."
             )
             self.license_banner.show()
             return
         state = self.license.current_state(self.active_account_id)
         messages = {
             "need_key": "برای این حساب کلید فعال‌سازی یکبارمصرف لازم است.",
-            "need_bind": "کلید ثبت شد. با «ورود به حساب» وارد همان اکانت ایتا شوید تا لایسنس متصل شود.",
+            "need_bind": (
+                "کلید ثبت شد؛ لایسنس هنوز به حساب ایتا وصل نشده است. "
+                "دوباره «ورود به حساب» را بزنید (حتی اگر ذخیره شده باشد) تا اتصال کامل شود. "
+                "اگر خطا ماند، همان کلید را دوباره در «فعال‌سازی» وارد کنید."
+            ),
             "identity_mismatch": "اکانت ایتا عوض شده است. کلید فعال‌سازی جدید لازم است.",
             "revoked": "لایسنس این حساب لغو شده است.",
             "allowed": "",
@@ -224,6 +258,7 @@ class Window(QMainWindow):
             if not license_id:
                 raise LicenseAPIError("پاسخ سرور نامعتبر است.")
             self.store.attach_license(self.active_account_id, license_id, result.get("status", "pending_bind"))
+            self._save_license_token_from_redeem(self.active_account_id, result)
             self.rebuild_engine()
             self.run_license_validate()
             self.fail("")
@@ -278,7 +313,43 @@ class Window(QMainWindow):
         self.media_note=label("فایل به‌صورت خودکار در ایتا پیوست و ارسال می‌شود.","note",True);media_l.addWidget(self.media_note);cl.addWidget(self.media_box);self.media_box.hide();self.mode_combo.currentIndexChanged.connect(self.mode_changed)
         self.message_label=label("متن پیام");cl.addWidget(self.message_label)
         self.message=QPlainTextEdit();opt=QTextOption();opt.setAlignment(Qt.AlignRight);opt.setTextDirection(Qt.RightToLeft);self.message.document().setDefaultTextOption(opt);self.message.setPlaceholderText("متن پیام را وارد کنید…");self.message.setMinimumHeight(82);self.message.setMaximumHeight(104);self.message.textChanged.connect(self.text_changed);cl.addWidget(self.message)
-        self.char_count=label("۰ / ۴۰۰۰","muted");cl.addWidget(self.char_count);column_b.addWidget(compose)
+        self.char_count=label("۰ / ۴۰۰۰","muted");cl.addWidget(self.char_count)
+        self.opt_out_footer_cb = QCheckBox("افزودن متن لغو به انتهای پیام هنگام ارسال")
+        self.opt_out_footer_cb.setChecked(True)
+        self.opt_out_footer_cb.toggled.connect(self.apply_opt_out_footer)
+        cl.addWidget(self.opt_out_footer_cb)
+        self.opt_out_footer_hint = label("", "sectionHint", True)
+        cl.addWidget(self.opt_out_footer_hint)
+        column_b.addWidget(compose)
+
+        filter_card, fl = card()
+        fl.addWidget(label("فیلتر مخاطب (سراسری)", "sectionTitle"))
+        fl.addWidget(label(
+            f"پیش‌فرض: اگر مخاطب فقط عدد «{DEFAULT_OPT_OUT_TOKEN}» (یا کد دلخواه شما) را در چت بفرستد، دیگر پیام نمی‌گیرد. برای همه روش‌های ارسال اعمال می‌شود.",
+            "sectionHint",
+            True,
+        ))
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(8)
+        opt_row.addWidget(label("کد لغو"))
+        self.opt_out_input = QLineEdit()
+        self.opt_out_input.setPlaceholderText(f"پیش‌فرض {DEFAULT_OPT_OUT_TOKEN}")
+        self.opt_out_input.setMaximumWidth(112)
+        self.opt_out_input.setLayoutDirection(Qt.LeftToRight)
+        self.opt_out_input.setToolTip(
+            "۲ تا ۴ رقم؛ خالی بگذارید = پیش‌فرض «۱۲». Enter یا خروج از فیلد = ذخیره."
+        )
+        self.opt_out_input.editingFinished.connect(self.apply_opt_out)
+        self.opt_out_input.returnPressed.connect(self.apply_opt_out)
+        opt_row.addWidget(self.opt_out_input)
+        self.blocked_list_btn = button("لیست مسدودی‌ها")
+        self.blocked_list_btn.clicked.connect(self.manage_blocked)
+        opt_row.addWidget(self.blocked_list_btn)
+        self.blocked_count = label("۰ مسدود", "muted")
+        opt_row.addWidget(self.blocked_count)
+        opt_row.addStretch(1)
+        fl.addLayout(opt_row)
+        column_b.addWidget(filter_card)
 
         recipients,rl=card();row=QHBoxLayout();row.addWidget(label("گیرندگان پیام","sectionTitle"));row.addStretch(1)
         self.preview_btn=button("دریافت بازه","primary");self.preview_btn.clicked.connect(self.request_preview);row.addWidget(self.preview_btn);rl.addLayout(row)
@@ -310,16 +381,8 @@ class Window(QMainWindow):
         select_row=QHBoxLayout();self.selection_count=label("۰ گیرنده انتخاب شده","sectionHint");select_row.addWidget(self.selection_count,1)
         self.select_all_btn=button("انتخاب همه");self.select_all_btn.clicked.connect(self.select_all_range);select_row.addWidget(self.select_all_btn)
         self.clear_selection=button("پاک‌کردن انتخاب");self.clear_selection.clicked.connect(self.unselect_all);select_row.addWidget(self.clear_selection);rl.addLayout(select_row)
-        block_row=QHBoxLayout();block_row.setSpacing(8)
-        block_row.addWidget(label("شاخص انصراف", "muted"))
-        self.opt_out_input=QLineEdit();self.opt_out_input.setPlaceholderText("مثلاً 2");self.opt_out_input.setMaximumWidth(88)
-        self.opt_out_input.setLayoutDirection(Qt.LeftToRight);self.opt_out_input.setToolTip(
-            "اگر آخرین پیام گفتگو فقط همین عدد باشد (مثلاً 2 یا ۲)، ارسال نمی‌شود و مخاطب به مسدودی اضافه می‌شود."
-        )
-        self.opt_out_input.editingFinished.connect(self.apply_opt_out);block_row.addWidget(self.opt_out_input)
-        self.block_selected_btn=button("مسدود کردن انتخاب‌شده");self.block_selected_btn.clicked.connect(self.block_selected);block_row.addWidget(self.block_selected_btn)
-        self.blocked_list_btn=button("لیست مسدودی‌ها");self.blocked_list_btn.clicked.connect(self.manage_blocked);block_row.addWidget(self.blocked_list_btn)
-        self.blocked_count=label("۰ مسدود","muted");block_row.addWidget(self.blocked_count);block_row.addStretch(1);rl.addLayout(block_row)
+        self.block_selected_btn=button("مسدود کردن انتخاب‌شده");self.block_selected_btn.clicked.connect(self.block_selected)
+        block_sel_row=QHBoxLayout();block_sel_row.addStretch(1);block_sel_row.addWidget(self.block_selected_btn);rl.addLayout(block_sel_row)
         self.people=QListWidget();self.people.setMinimumHeight(180);self.people.setMaximumHeight(250);self.people.setAlternatingRowColors(True);self.people.itemChanged.connect(self.selection_changed);rl.addWidget(self.people);self.people.hide()
         self.preview_pager=QWidget();pr=QHBoxLayout(self.preview_pager);pr.setContentsMargins(0,0,0,0)
         self.preview_prev=button("قبلی");self.preview_next=button("بعدی");self.preview_page_label=label("","muted");self.preview_page_label.setAlignment(Qt.AlignCenter)
@@ -413,6 +476,7 @@ class Window(QMainWindow):
         self.reset_composer()
         self.reload_accounts()
         self.run_license_validate()
+        self.sync_opt_out_from_engine()
         self.refresh()
 
     def add_account(self):
@@ -431,6 +495,7 @@ class Window(QMainWindow):
             if not license_id:
                 raise LicenseAPIError("پاسخ سرور نامعتبر است.")
             account_id=self.store.add(name, license_id, result.get("status", "pending_bind"))
+            self._save_license_token_from_redeem(account_id, result)
             self.active_account_id=account_id
             self.store.select(account_id)
             self.rebuild_engine()
@@ -445,7 +510,14 @@ class Window(QMainWindow):
             self.fail(exc)
         except Exception as exc:self.fail(exc)
 
-    def login(self): self.perform(lambda:self.engine.begin("در انتظار ورود",self.engine.login))
+    def login(self):
+        self.perform(
+            lambda: self.engine.begin(
+                "در انتظار ورود",
+                self.engine.login,
+                allow_pending_bind=True,
+            )
+        )
     def inspect_account(self):
         self.perform(lambda:self.engine.begin("مشاهده حساب",self.engine.inspect_account))
     def range_changed(self):
@@ -472,21 +544,43 @@ class Window(QMainWindow):
             cancel_btn.setText("انصراف")
         return box.exec()==QMessageBox.Ok
 
+    def _template_path(self, filename: str) -> Path | None:
+        local = RESOURCES / filename
+        if local.is_file():
+            return local.resolve()
+        cache_dir = APP / "templates"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cached = cache_dir / filename
+        if cached.is_file():
+            return cached.resolve()
+        url = f"{API_BASE.rstrip('/')}/downloads/{filename}"
+        try:
+            import urllib.request
+
+            req = urllib.request.Request(url, headers={"User-Agent": "EitaaSenderDesktop/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                cached.write_bytes(resp.read())
+            return cached.resolve()
+        except Exception as exc:
+            self.fail(f"دانلود فایل نمونه از سرور ممکن نشد ({url}): {exc}")
+            return None
+
     def open_phone_template(self):
-        xlsx=RESOURCES/"phone-list-template.xlsx"
-        if not xlsx.is_file():
-            self.fail("فایل phone-list-template.xlsx در پوشه برنامه نیست.")
+        xlsx = self._template_path("phone-list-template.xlsx")
+        if xlsx is None:
             return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(xlsx.resolve())))
-        csv_hint=RESOURCES/"phone-list-template.csv"
-        if csv_hint.is_file():
-            self.fail("")
-            QMessageBox.information(
-                self,
-                "فایل نمونه",
-                "الگوی اکسل باز شد. برای بارگذاری در برنامه از CSV UTF-8 استفاده کنید؛ "
-                "phone-list-template.csv در همان پوشه برنامه است.",
-            )
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(xlsx)))
+        csv_hint = self._template_path("phone-list-template.csv")
+        self.fail("")
+        extra = ""
+        if csv_hint is not None:
+            extra = f"\nفایل CSV برای بارگذاری: {csv_hint}"
+        QMessageBox.information(
+            self,
+            "فایل نمونه",
+            "الگوی اکسل باز شد. پس از ویرایش، با «CSV UTF-8» ذخیره کنید و در برنامه بارگذاری کنید."
+            + extra,
+        )
 
     def import_phone_list_csv(self):
         if not self.license_allows_operations():
@@ -562,7 +656,13 @@ class Window(QMainWindow):
         text=self.message.toPlainText()
         if len(text)>4000:
             self.message.blockSignals(True);self.message.setPlainText(text[:4000]);self.message.blockSignals(False);text=text[:4000]
-        self.char_count.setText(f"{fa(len(text))} / ۴۰۰۰");self.update_controls()
+        extra=0
+        if hasattr(self,"opt_out_footer_cb") and self.opt_out_footer_cb.isChecked():
+            extra=len("\n\n"+opt_out_footer_suffix(self.engine.effective_opt_out_token()))
+        total=len(text)+extra
+        suffix=f" (+{fa(extra)} متن لغو)" if extra else ""
+        warn=" — بیش از حد!" if total>4000 else ""
+        self.char_count.setText(f"{fa(len(text))} / ۴۰۰۰{suffix}{warn}");self.update_controls()
     def pick_media(self):
         kind=self.kind()
         filters={"image":"تصاویر (*.png *.jpg *.jpeg *.webp)","video":"ویدیو (*.mp4 *.webm *.mov *.mkv)","audio":"فایل صوتی (*.mp3 *.m4a *.aac *.wav *.ogg *.opus *.flac)"}
@@ -632,7 +732,7 @@ class Window(QMainWindow):
             action+=" برای هر شماره، مخاطب در ایتا افزوده یا باز می‌شود."
         prompt=f"{fa(len(ids))} نفر انتخاب شده‌اند.\nآیا همه گیرندگان انتظار دریافت این پیام را دارند؟\n{action}\nپیش‌نویس قبلی همان گفت‌وگو پاک می‌شود."
         if QMessageBox.question(self,"بررسی گیرندگان",prompt)!=QMessageBox.Yes:return
-        payload={"preview_token":self.view_cache.get("preview_token"),"ids":ids,"reviewed_recipients":True,"consent_roster_reviewed":imported,"phone_list_acknowledged":phone_list,"message":self.message.toPlainText(),"media_type":self.kind(),"media_path":str(self.media_file) if self.kind()!="text" and self.media_file else None}
+        payload={"preview_token":self.view_cache.get("preview_token"),"ids":ids,"reviewed_recipients":True,"consent_roster_reviewed":imported,"phone_list_acknowledged":phone_list,"message":self.engine.message_for_send(self.message.toPlainText()),"media_type":self.kind(),"media_path":str(self.media_file) if self.kind()!="text" and self.media_file else None}
         try:
             self.engine.prepare(payload)
         except DuplicateRecipientsError as exc:
@@ -648,7 +748,7 @@ class Window(QMainWindow):
                 "اعلان رسمی، تبلیغ و پیام‌های ذخیره‌شده رد می‌شوند. گفتگوهایی که همین پیام را قبلاً گرفته‌اند رد می‌شوند.\n"
                 "ادامه می‌دهید؟")
         if QMessageBox.question(self,"ارسال به همه پیوی‌ها",prompt)!=QMessageBox.Yes:return
-        payload={"reviewed_recipients":True,"message":self.message.toPlainText(),"media_type":self.kind(),
+        payload={"reviewed_recipients":True,"message":self.engine.message_for_send(self.message.toPlainText()),"media_type":self.kind(),
                  "media_path":str(self.media_file) if self.kind()!="text" and self.media_file else None}
         try:
             self.engine.prepare_walk(payload)
@@ -680,10 +780,49 @@ class Window(QMainWindow):
         try:self.engine.prepare(payload)
         except Exception as error:self.fail(error)
 
+    def update_opt_out_footer_hint(self):
+        if not hasattr(self, "opt_out_footer_hint"):
+            return
+        eff = self.engine.effective_opt_out_token()
+        line = opt_out_footer_suffix(eff)
+        if hasattr(self, "opt_out_footer_cb") and self.opt_out_footer_cb.isChecked():
+            self.opt_out_footer_hint.setText(f"هنگام ارسال اضافه می‌شود: «{line}»")
+        else:
+            self.opt_out_footer_hint.setText("متن لغو به پیام اضافه نمی‌شود؛ فیلتر عددی همچنان فعال است.")
+
+    def sync_opt_out_from_engine(self):
+        if not hasattr(self, "opt_out_input"):
+            return
+        tok = self.engine.opt_out_token()
+        self.opt_out_input.blockSignals(True)
+        self.opt_out_input.setText(tok)
+        self.opt_out_input.blockSignals(False)
+        if hasattr(self, "opt_out_footer_cb"):
+            self.opt_out_footer_cb.blockSignals(True)
+            self.opt_out_footer_cb.setChecked(self.engine.opt_out_append_footer())
+            self.opt_out_footer_cb.blockSignals(False)
+        self.update_opt_out_footer_hint()
+
     def apply_opt_out(self):
-        try:self.engine.set_opt_out_token(self.opt_out_input.text())
-        except Exception as exc:self.fail(exc)
+        try:
+            self.engine.set_opt_out_token(self.opt_out_input.text())
+        except Exception as exc:
+            self.fail(exc)
+            self.sync_opt_out_from_engine()
+            return
+        self.fail("")
+        self.update_opt_out_footer_hint()
         self.refresh()
+
+    def apply_opt_out_footer(self, _checked=False):
+        try:
+            self.engine.set_opt_out_append_footer(self.opt_out_footer_cb.isChecked())
+        except Exception as exc:
+            self.fail(exc)
+            return
+        self.fail("")
+        self.update_opt_out_footer_hint()
+        self.text_changed()
 
     def block_selected(self):
         if not self.view_cache.get("preview_token"):return
@@ -848,11 +987,24 @@ class Window(QMainWindow):
         blocked_n=len(v.get("blocked_ids") or [])
         self.blocked_count.setText(f"{fa(blocked_n)} مسدود")
         tok=v.get("opt_out_token") or ""
-        if hasattr(self,"opt_out_input") and self.opt_out_input.text()!=tok:
-            self.opt_out_input.blockSignals(True);self.opt_out_input.setText(tok);self.opt_out_input.blockSignals(False)
+        if hasattr(self, "opt_out_input") and not self.opt_out_input.hasFocus():
+            shown = self.opt_out_input.text().strip()
+            if shown != tok:
+                self.opt_out_input.blockSignals(True)
+                self.opt_out_input.setText(tok)
+                self.opt_out_input.blockSignals(False)
+        if hasattr(self, "opt_out_footer_cb") and not self.opt_out_footer_cb.hasFocus():
+            want = bool(v.get("opt_out_append_footer", True))
+            if self.opt_out_footer_cb.isChecked() != want:
+                self.opt_out_footer_cb.blockSignals(True)
+                self.opt_out_footer_cb.setChecked(want)
+                self.opt_out_footer_cb.blockSignals(False)
+                self.update_opt_out_footer_hint()
         self.block_selected_btn.setEnabled(not busy and not active and bool(v.get("preview_token")) and len(self.checked_ids)>0)
         self.blocked_list_btn.setEnabled(not busy)
         self.opt_out_input.setEnabled(not busy)
+        if hasattr(self, "opt_out_footer_cb"):
+            self.opt_out_footer_cb.setEnabled(not busy)
         pp=v.get("preview_page",0);pn=v.get("preview_pages",1)
         self.preview_pager.setVisible(pn>1 and bool(v.get("preview_token")));self.preview_page_label.setText(f"صفحه {fa(pp+1)} از {fa(pn)}")
         self.preview_prev.setEnabled(not busy and not active and pp>0);self.preview_next.setEnabled(not busy and not active and pp+1<pn)

@@ -29,6 +29,7 @@ class LicenseClient:
         self.install_path = APP / "install.json"
         self.session_validated = False
         self.offline = False
+        self.last_connect_error = ""
         self.account_states: dict[str, str] = {}
         self._pending_token: str | None = None
 
@@ -77,7 +78,13 @@ class LicenseClient:
                 message = exc.reason or str(exc)
             raise LicenseAPIError(str(message)) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise LicenseOfflineError("اتصال به سرور لایسنس برقرار نشد.") from exc
+            reason = getattr(exc, "reason", exc)
+            self.last_connect_error = f"{url} — {reason}"
+            raise LicenseOfflineError(
+                "اتصال به سرور لایسنس برقرار نشد. آدرس: "
+                + self.api_base
+                + " — اینترنت یا آدرس سرور (license_api.txt) را بررسی کنید."
+            ) from exc
 
     def redeem(self, code: str) -> dict:
         code = (code or "").strip().replace(" ", "").upper()
@@ -92,19 +99,38 @@ class LicenseClient:
             self._pending_token = token.strip()
         return result
 
-    def consume_pending_token(self) -> str | None:
+    def peek_pending_token(self) -> str | None:
         token = self._pending_token
+        return token.strip() if isinstance(token, str) and token.strip() else None
+
+    def consume_pending_token(self) -> str | None:
+        token = self.peek_pending_token()
         self._pending_token = None
         return token
 
-    def bind(self, license_token: str, eitaa_subject: str) -> dict:
+    def clear_pending_token(self) -> None:
+        self._pending_token = None
+
+    def bind(
+        self,
+        license_token: str | None,
+        eitaa_subject: str,
+        *,
+        license_id: str | None = None,
+    ) -> dict:
         subject = (eitaa_subject or "").strip()
         if not subject:
             raise LicenseAPIError("شناسه حساب ایتا شناسایی نشد.")
-        return self._post(
-            "/v1/accounts/bind",
-            {"license_token": license_token, "eitaa_subject": subject, "install_id": self.install_id()},
-        )
+        payload = {"eitaa_subject": subject, "install_id": self.install_id()}
+        token = (license_token or "").strip()
+        if token:
+            payload["license_token"] = token
+        lid = (license_id or "").strip()
+        if lid:
+            payload["license_id"] = lid
+        if not token and not lid:
+            raise LicenseAPIError("اطلاعات اتصال لایسنس کافی نیست.")
+        return self._post("/v1/accounts/bind", payload)
 
     def validate_startup(self, accounts: list[dict]) -> dict:
         if not self.enforce:

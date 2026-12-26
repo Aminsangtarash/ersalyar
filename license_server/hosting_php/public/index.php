@@ -14,6 +14,7 @@ $cfg = require $configPath;
 require_once dirname(__DIR__) . '/private/lib/db.php';
 require_once dirname(__DIR__) . '/private/lib/api.php';
 require_once dirname(__DIR__) . '/private/lib/panel.php';
+require_once dirname(__DIR__) . '/private/lib/admin_data.php';
 require_once dirname(__DIR__) . '/private/lib/security.php';
 
 $pdo = db_connect($cfg);
@@ -69,7 +70,7 @@ function handle_admin(PDO $pdo, array $cfg, string $sub, string $method): void
         $pass = $_POST['password'] ?? '';
         if (!hash_equals($cfg['admin_secret'], $pass)) {
             header('Content-Type: text/html; charset=utf-8');
-            echo panel_login('رمز نادرست است.');
+            echo panel_login($cfg['base_path'] ?? '', 'رمز نادرست است.');
             exit;
         }
         $_SESSION['admin'] = true;
@@ -123,24 +124,33 @@ function handle_admin(PDO $pdo, array $cfg, string $sub, string $method): void
         header('Location: codes', true, 303);
         exit;
     }
+    if ($sub === '/release' && $method === 'POST') {
+        if (!admin_ok()) {
+            header('Location: ../admin', true, 303);
+            exit;
+        }
+        $licenseId = trim((string) ($_POST['license_id'] ?? ''));
+        $ok = release_pending_key($pdo, $licenseId);
+        header('Location: ../admin?' . ($ok ? 'released=1' : 'release_err=1'), true, 303);
+        exit;
+    }
     if ($sub === '/' && $method === 'GET') {
         if (!admin_ok()) {
             header('Content-Type: text/html; charset=utf-8');
-            echo panel_login();
+            echo panel_login($cfg['base_path'] ?? '');
             exit;
         }
-        $rows = $pdo->query(
-            'SELECT status, note, created_at, redeemed_at, license_id FROM activation_keys ORDER BY created_at DESC LIMIT 40'
-        )->fetchAll(PDO::FETCH_ASSOC);
-        $stats = ['total' => 0, 'unused' => 0, 'redeemed' => 0];
-        foreach ($pdo->query('SELECT status, COUNT(*) c FROM activation_keys GROUP BY status') as $s) {
-            $stats['total'] += (int) $s['c'];
-            if (isset($stats[$s['status']])) {
-                $stats[$s['status']] = (int) $s['c'];
-            }
+        $q = trim((string) ($_GET['q'] ?? ''));
+        $flash = '';
+        if (isset($_GET['released']) && $_GET['released'] === '1') {
+            $flash = 'کلید آزاد شد؛ مشتری می‌تواند دوباره همان کلید را وارد کند.';
         }
+        if (isset($_GET['release_err'])) {
+            $flash = 'آزادسازی انجام نشد (فقط کلیدهای در انتظار ورود).';
+        }
+        $base = $cfg['base_path'] ?? '';
         header('Content-Type: text/html; charset=utf-8');
-        echo panel_dashboard($rows, $stats, $cfg['base_path'] ?? '');
+        echo panel_dashboard(recent_keys($pdo, $q), key_stats($pdo), binding_count($pdo), $base, $q, $flash);
         exit;
     }
     http_response_code(404);

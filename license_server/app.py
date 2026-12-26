@@ -51,9 +51,10 @@ class RedeemBody(BaseModel):
 
 
 class BindBody(BaseModel):
-    license_token: str
+    license_token: str = ""
     eitaa_subject: str
     install_id: str
+    license_id: str | None = None
 
 
 class ValidateAccount(BaseModel):
@@ -113,13 +114,29 @@ def bind_account(body: BindBody, request: Request):
     subject = (body.eitaa_subject or "").strip()
     if not install_id or not subject:
         raise HTTPException(status_code=400, detail="درخواست نامعتبر است.")
-    try:
-        claims = decode_license_token(body.license_token)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail="توکن لایسنس نامعتبر یا منقضی شده است.") from exc
-    license_id = str(claims.get("sub") or "")
-    if claims.get("install_id") != install_id:
-        raise HTTPException(status_code=400, detail="توکن با این دستگاه سازگار نیست.")
+    license_id = ""
+    token = (body.license_token or "").strip()
+    if token:
+        try:
+            claims = decode_license_token(token)
+            license_id = str(claims.get("sub") or "")
+            if claims.get("install_id") != install_id:
+                raise HTTPException(status_code=400, detail="توکن با این دستگاه سازگار نیست.")
+        except HTTPException:
+            raise
+        except Exception:
+            license_id = ""
+    if not license_id:
+        license_id = (body.license_id or "").strip()
+        if not license_id:
+            raise HTTPException(status_code=400, detail="توکن لایسنس نامعتبر یا منقضی شده است.")
+        with db.transaction() as conn:
+            lic = db.get_license(conn, license_id)
+        if lic is None or lic["install_id"] != install_id or lic["status"] != "pending_bind":
+            raise HTTPException(
+                status_code=400,
+                detail="اتصال لایسنس با این دستگاه ممکن نیست؛ کلید را دوباره فعال کنید.",
+            )
     with db.transaction() as conn:
         status = db.bind_license(conn, license_id, install_id, subject)
         db.audit(
@@ -199,15 +216,35 @@ def admin_create_keys(body: CreateKeysBody, _: bool = Depends(require_admin)):
 def admin_panel(request: Request):
     if not admin_session_ok(request):
         return HTMLResponse(login_page())
+    search = (request.query_params.get("q") or "").strip()
+    flash = ""
+    if request.query_params.get("released") == "1":
+        flash = "کلید آزاد شد؛ مشتری می‌تواند دوباره همان کلید را وارد کند."
+    if request.query_params.get("release_err"):
+        flash = "آزادسازی انجام نشد (فقط کلیدهای در انتظار ورود)."
     with db.transaction() as conn:
-        rows = list(db.recent_keys(conn))
-        stats = {"total": 0, "unused": 0, "redeemed": 0}
+        rows = list(db.recent_keys(conn, search))
+        stats = {"total": 0, "unused": 0, "pending_bind": 0, "redeemed": 0}
         for row in conn.execute("SELECT status, COUNT(*) c FROM activation_keys GROUP BY status"):
             stats["total"] += row["c"]
             if row["status"] in stats:
                 stats[row["status"]] = row["c"]
-    flash = request.query_params.get("ok", "")
-    return HTMLResponse(dashboard_page(rows=rows, stats=stats, flash=flash))
+        bound = db.binding_count(conn)
+    return HTMLResponse(
+        dashboard_page(rows=rows, stats=stats, bound_count=bound, search=search, flash=flash)
+    )
+
+
+@app.post("/admin/release", response_class=HTMLResponse)
+async def admin_release(request: Request):
+    if not admin_session_ok(request):
+        return RedirectResponse(url="/admin", status_code=303)
+    form = await request.form()
+    license_id = str(form.get("license_id") or "").strip()
+    ok = False
+    with db.transaction() as conn:
+        ok = db.release_pending_key(conn, license_id)
+    return RedirectResponse(url=f"/admin?{'released' if ok else 'release_err'}=1", status_code=303)
 
 
 @app.post("/admin/login")
@@ -249,6 +286,11 @@ def admin_codes(request: Request):
     if not codes:
         return RedirectResponse(url="/admin", status_code=303)
     return HTMLResponse(codes_page(codes, note))
+
+
+@app.get("/")
+def home_redirect():
+    return RedirectResponse(url="https://kimva.ir", status_code=302)
 
 
 @app.get("/health")

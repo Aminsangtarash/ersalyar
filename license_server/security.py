@@ -14,7 +14,7 @@ PEPPER = os.environ.get("LICENSE_KEY_PEPPER", "change-me-pepper")
 JWT_SECRET = os.environ.get("LICENSE_JWT_SECRET", "change-me-jwt-secret")
 ADMIN_SECRET = os.environ.get("LICENSE_ADMIN_SECRET", "change-me-admin")
 JWT_ISSUER = "eitaa-sender-license"
-JWT_TTL_SECONDS = int(os.environ.get("LICENSE_JWT_TTL", "900"))
+JWT_TTL_SECONDS = int(os.environ.get("LICENSE_JWT_TTL", "86400"))
 
 
 def hash_code(code: str) -> str:
