@@ -43,6 +43,13 @@ from licensing.user_messages import explain_license_error, license_banner_for_st
 from licensing.config import API_BASE
 
 RESOURCES = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
+
+# Win32/Qt: several extensions in one filter use «;» — default shows both xlsx and csv.
+PHONE_LIST_FILE_FILTERS = [
+    "Excel و CSV (*.xlsx;*.csv;*.xlsm)",
+    "Excel (*.xlsx;*.xlsm)",
+    "CSV (*.csv)",
+]
 STATUS_LABEL = {"pending":"در انتظار", "sending":"در حال ارسال", "submitted":"ثبت ارسال", "unknown":"نامشخص", "cancelled":"لغو شده"}
 STATUS_COLOR = {"pending":"#64748b", "sending":"#a16207", "submitted":"#147d58", "unknown":"#b45309", "cancelled":"#87919f"}
 DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
@@ -642,14 +649,16 @@ class Window(QMainWindow):
             return
         if not self.confirm_phone_list_disclaimer("بارگذاری لیست شماره"):
             return
-        path,_=QFileDialog.getOpenFileName(
-            self,
-            "بارگذاری لیست شماره",
-            "",
-            "Excel (*.xlsx);;CSV (*.csv);;Excel و CSV (*.xlsx *.csv)",
-        )
-        if not path:
+        dialog = QFileDialog(self, "بارگذاری لیست شماره")
+        dialog.setFileMode(QFileDialog.ExistingFile)
+        dialog.setNameFilters(PHONE_LIST_FILE_FILTERS)
+        dialog.selectNameFilter(PHONE_LIST_FILE_FILTERS[0])
+        if not dialog.exec():
             return
+        chosen = dialog.selectedFiles()
+        if not chosen:
+            return
+        path = chosen[0]
         try:
             self.engine.import_phone_list(path)
             self.preview_token=None

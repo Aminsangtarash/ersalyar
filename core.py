@@ -1770,18 +1770,76 @@ class Application:
         except Exception:
             pass
 
+    def _wait_chat_editor_for_peer(self, page, network, peer_id: str, *, timeout_s: float = 14):
+        pid = str(peer_id)
+        selector = f'div.input-message-input[role="textbox"][data-peer-id="{pid}"]:not(.input-field-input-fake)'
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            self.check(page, network)
+            editor = page.locator(selector)
+            if editor.count() == 1:
+                try:
+                    if editor.first.is_visible():
+                        return editor.first
+                except Exception:
+                    pass
+            page.wait_for_timeout(200)
+        return None
+
+    def _activate_phone_list_chat(self, page, network, peer_id: str, row=None):
+        pid = str(peer_id)
+        row = row or self._phone_list_chat_row(page, pid)
+        last_error = "کادر پیام دیده نشد."
+        for attempt in range(5):
+            self.check(page, network)
+            self.close_media_dialog(page)
+            target = row if row and row.count() >= 1 else self._phone_list_chat_row(page, pid)
+            try:
+                if target.count() >= 1:
+                    target.first.scroll_into_view_if_needed(timeout=3000)
+                    target.first.click(timeout=5000, force=True)
+                else:
+                    page.evaluate(
+                        """(id) => {
+                            const row = document.querySelector(
+                                `.new-chat a.chatlist-chat[data-peer-id="${id}"], `
+                                + `a.chatlist-chat[data-peer-id="${id}"]`
+                            );
+                            if (row) row.click();
+                        }""",
+                        pid,
+                    )
+            except Exception as exc:
+                last_error = str(exc)
+            page.wait_for_timeout(550)
+            editor = self._wait_chat_editor_for_peer(page, network, pid, timeout_s=6)
+            if editor:
+                self.log(f"گفتگوی خصوصی باز شد (شناسه {pid}).")
+                return editor
+            page.wait_for_timeout(300)
+        raise RuntimeError(
+            f"گفتگو باز نشد؛ کادر پیام برای شناسه {pid} آماده نشد. {last_error[:160]}"
+        )
+
     def ensure_chat_editor(self, page, network, person, chat, chats=None):
         pid = self.chat_peer_id(person)
+        phone_list = (self.state or {}).get("source") == "phone_list"
+        if phone_list:
+            editor = self._wait_chat_editor_for_peer(page, network, pid, timeout_s=2)
+            if editor:
+                return editor
+            return self._activate_phone_list_chat(page, network, pid, chat)
         selector = f'div.input-message-input[role="textbox"][data-peer-id="{pid}"]:not(.input-field-input-fake)'
         last_error = "کادر پیام دیده نشد."
         current_chat = chat
         for attempt in range(4):
             self.check(page, network)
             self.close_media_dialog(page)
-            try:
-                page.keyboard.press("Escape")
-            except Exception:
-                pass
+            if not phone_list or attempt > 0:
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
             page.wait_for_timeout(60 if attempt else 0)
             try:
                 current_chat.click(timeout=3500, force=True)
@@ -2157,21 +2215,24 @@ class Application:
         inp.fill("", timeout=3000)
         inp.fill(query, timeout=5000)
         page.wait_for_timeout(700)
-        target = page.locator(
-            ".new-chat a.chatlist-chat[data-peer-id], "
-            ".sidebar-slider a.chatlist-chat[data-peer-id], "
-            "a.chatlist-chat[data-peer-id]"
-        )
         deadline = time.monotonic() + 22
         while time.monotonic() < deadline:
             self.check(page, network)
+            target = page.locator(
+                ".new-chat a.chatlist-chat[data-peer-id]:visible, "
+                ".sidebar-slider:has(.input-search-input:visible) a.chatlist-chat[data-peer-id]:visible"
+            )
             if target.count() >= 1:
                 row = target.first
                 peer_id = row.get_attribute("data-peer-id")
-                row.click(timeout=5000)
-                page.wait_for_timeout(500)
-                peer_id = peer_id or self._capture_open_peer_id(page, 4000)
+                row.scroll_into_view_if_needed(timeout=3000)
+                row.click(timeout=5000, force=True)
+                page.wait_for_timeout(600)
+                peer_id = peer_id or self._capture_open_peer_id(page, 5000)
+                if peer_id and self._wait_chat_editor_for_peer(page, network, str(peer_id), timeout_s=8):
+                    return row, str(peer_id)
                 if peer_id:
+                    self._activate_phone_list_chat(page, network, str(peer_id), row)
                     return row, str(peer_id)
             page.wait_for_timeout(250)
         raise RuntimeError("مخاطب پس از افزودن در جست‌وجوی گفتگوی جدید دیده نشد.")
@@ -2193,8 +2254,7 @@ class Application:
             proxy["id"] = str(person["peer_id"])
             row = self._phone_list_chat_row(page, proxy["id"])
             if row.count() >= 1:
-                row.click(timeout=5000)
-                page.wait_for_timeout(400)
+                self._activate_phone_list_chat(page, network, proxy["id"], row)
                 return row
             return self.resolve_chat_row(
                 page, network, chats, proxy, search_name=person.get("name"),
@@ -2235,10 +2295,9 @@ class Application:
         with self.mutex:
             self.save()
         self.log(f"شناسه ایتا ثبت شد: {peer_id} برای {person.get('name')}")
-        chat_row = self._phone_list_chat_row(page, peer_id)
-        if chat_row.count() >= 1:
-            return chat_row
-        return row
+        chat_row = row if row else self._phone_list_chat_row(page, peer_id)
+        self._activate_phone_list_chat(page, network, str(peer_id), chat_row)
+        return chat_row
 
     def _open_first_search_chat(self, page, network, query):
         self.check(page, network)
