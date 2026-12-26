@@ -384,6 +384,10 @@ def phone_for_eitaa_contact_suffix(phone_raw):
     raise ValueError("شماره برای فیلد +98 ایتا باید موبایل ۱۰ رقمی 9xxxxxxxxx باشد.")
 
 
+def phone_for_eitaa_contact_intl(phone_raw) -> str:
+    return "+98" + phone_for_eitaa_contact_suffix(phone_raw)
+
+
 def _phone_list_index_column(fields: dict) -> str | None:
     for alias in ("index", "shakhis", "ref", "code", "شاخص", "ردیف"):
         col = fields.get(alias)
@@ -1959,27 +1963,61 @@ class Application:
         if last:
             self._set_contenteditable(page, ".popup-container .input-field-last-name .input-field-input", last)
             page.wait_for_timeout(150)
-        suffix = phone_for_eitaa_contact_suffix(phone)
-        filled = page.evaluate(
-            """([tail]) => {
-                const el = document.querySelector('.popup-container .input-field-phone .input-field-input');
-                if (!el) return false;
+        self._fill_add_contact_phone_field(page, phone)
+
+    def _fill_add_contact_phone_field(self, page, phone: str):
+        full = phone_for_eitaa_contact_intl(phone)
+        digits = full.replace("+", "")
+        phone_el = page.locator(
+            ".popup-container .input-field-phone .input-field-input, "
+            ".popup-container .input-field-phone input"
+        ).first
+        phone_el.click(timeout=5000)
+        page.wait_for_timeout(120)
+        page.evaluate(
+            """([intl, digits]) => {
+                const root = document.querySelector('.popup-container .input-field-phone');
+                if (!root) return;
+                const inp = root.querySelector('input[type="tel"], input[inputmode="tel"], input');
+                if (inp) {
+                    inp.focus();
+                    inp.value = intl;
+                    inp.dispatchEvent(new Event('input', { bubbles: true }));
+                    inp.dispatchEvent(new Event('change', { bubbles: true }));
+                    return;
+                }
+                const el = root.querySelector('.input-field-input');
+                if (!el) return;
                 el.focus();
-                el.textContent = '+98' + tail;
-                el.dispatchEvent(new InputEvent('input', {bubbles: true, data: tail}));
-                el.dispatchEvent(new Event('change', {bubbles: true}));
-                el.dispatchEvent(new Event('blur', {bubbles: true }));
-                el.focus();
-                return true;
+                const sel = window.getSelection();
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                sel.removeAllRanges();
+                sel.addRange(range);
+                document.execCommand('delete', false, null);
+                if (!document.execCommand('insertText', false, intl)) {
+                    el.textContent = intl;
+                }
+                el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
             }""",
-            suffix,
+            [full, digits],
         )
-        if not filled:
-            phone_el = page.locator(".popup-container .input-field-phone .input-field-input").first
-            phone_el.click(timeout=5000)
-            page.keyboard.press("End")
-            page.keyboard.type(suffix, delay=25)
-        page.wait_for_timeout(350)
+        page.wait_for_timeout(250)
+        got = page.evaluate(
+            """() => {
+                const root = document.querySelector('.popup-container .input-field-phone');
+                if (!root) return '';
+                return (root.innerText || root.textContent || '').replace(/\\D/g, '');
+            }"""
+        ) or ""
+        if digits not in got and not got.endswith(digits):
+            phone_el.click(timeout=3000)
+            phone_el.press("Control+A")
+            page.wait_for_timeout(80)
+            phone_el.press_sequentially(full, delay=40)
+            page.wait_for_timeout(300)
+        page.wait_for_timeout(150)
 
     def _click_add_contact_confirm(self, page):
         deadline = time.monotonic() + 12
