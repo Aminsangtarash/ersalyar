@@ -1915,8 +1915,9 @@ class Application:
             editor = self._resolve_composer_editor(page, person)
             self.write_editor(page, editor, self.state["message"], network)
             self.check(page, network)
-            how = self.submit_composer_text(page, editor, send_key, network, phone_list=phone_list)
-            self.log("ارسال متن: " + ("دکمه ارسال" if how != "key" else "کلید " + send_key))
+            key = "Enter" if phone_list else send_key
+            how = self.submit_composer_text(page, editor, key, network, phone_list=phone_list)
+            self.log("ارسال متن: کلید " + key)
         with self.mutex:
             person["status"] = "submitted"
             person["submitted_at"] = now()
@@ -2587,102 +2588,11 @@ class Application:
                 page.wait_for_timeout(120)
         raise RuntimeError("آماده‌سازی کادر پیام ناموفق بود؛ بدون ارسال متوقف شد: " + last_error[:250])
 
-    def _prime_composer_for_send(self, page, editor):
-        try:
-            editor.click(timeout=2000, force=True)
-        except Exception:
-            pass
-        page.evaluate(
-            """() => {
-                const vis = (el) => {
-                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-                    return r.width > 6 && r.height > 6 && s.display !== 'none' && s.visibility !== 'hidden';
-                };
-                let el = document.activeElement;
-                if (!el || !el.isContentEditable) {
-                    el = [...document.querySelectorAll(
-                        'div.input-message-input[role="textbox"]:not(.input-field-input-fake)'
-                    )].find(vis);
-                }
-                if (!el) return;
-                el.focus();
-                el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
-            }"""
-        )
-        page.wait_for_timeout(150)
-
-    def _eitaa_send_button_state(self, page):
-        return page.evaluate(
-            """() => {
-                const vis = (el) => {
-                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-                    return r.width > 8 && r.height > 8 && s.display !== 'none'
-                        && s.visibility !== 'hidden' && Number(s.opacity) > 0.05;
-                };
-                const btn = [
-                    ...document.querySelectorAll(
-                        'button.btn-icon.rp.btn-circle.btn-send, button.btn-circle.btn-send.animated-button-icon'
-                    ),
-                ].find(vis);
-                if (!btn) return {found: false};
-                const r = btn.getBoundingClientRect();
-                const base = {found: true, x: r.x + r.width / 2, y: r.y + r.height / 2,
-                    disabled: !!(btn.disabled || btn.classList.contains('disabled'))};
-                const sendIco = btn.querySelector('[data-icon="send"], .btn-send-icon-send');
-                const micIco = btn.querySelector('[data-icon="microphone_filled"], .btn-send-icon-record');
-                const iconOn = (el) => {
-                    if (!el) return false;
-                    const s = getComputedStyle(el);
-                    return s.display !== 'none' && s.visibility !== 'hidden'
-                        && parseFloat(s.opacity || '1') > 0.12;
-                };
-                const sendMode = btn.classList.contains('send') && !btn.classList.contains('record')
-                    || iconOn(sendIco) && !iconOn(micIco);
-                return { ...base, sendMode };
-            }"""
-        )
-
-    def _click_eitaa_send_button(self, page):
-        return page.evaluate(
-            """() => {
-                const vis = (el) => {
-                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-                    return r.width > 8 && r.height > 8 && s.display !== 'none'
-                        && s.visibility !== 'hidden';
-                };
-                const btn = [
-                    ...document.querySelectorAll(
-                        'button.btn-icon.rp.btn-circle.btn-send.send, '
-                        + 'button.btn-circle.btn-send.send, '
-                        + 'button.btn-circle.btn-send'
-                    ),
-                ].find(vis);
-                if (!btn) return false;
-                btn.click();
-                return true;
-            }"""
-        )
-
     def click_composer_send(self, page, editor, send_key):
-        loc = page.locator(
-            "button.btn-icon.rp.btn-circle.btn-send.send, "
-            "button.btn-circle.btn-send.send, "
-            "button.btn-icon.rp.btn-circle.btn-send"
-        )
-        if loc.count() >= 1:
-            loc.first.click(timeout=2500, force=True)
-            return "eitaa-send-btn"
-        if self._click_eitaa_send_button(page):
-            return "eitaa-send-js"
-        state = self._eitaa_send_button_state(page) or {}
-        if state.get("found"):
-            page.mouse.click(state["x"], state["y"])
-            return "mouse"
-        if send_key == "Control+Enter":
-            page.keyboard.press("Control+Enter")
-        else:
-            page.keyboard.press("Enter")
+        editor.click(timeout=2500)
+        page.wait_for_timeout(50)
+        key = send_key if send_key == "Control+Enter" else "Enter"
+        editor.press(key)
         return "key"
 
     def wait_submit(self, page, editor, network, timeout=6, before=None, *, phone_list=False):
