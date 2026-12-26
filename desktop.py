@@ -155,9 +155,9 @@ class Window(QMainWindow):
         self.build()
         self.reload_accounts()
         self.sync_opt_out_from_engine()
+        self.run_license_validate()
         self.refresh()
         self.timer=QTimer(self);self.timer.timeout.connect(self.refresh);self.timer.start(550)
-        QTimer.singleShot(0, self.run_license_validate)
 
     def _on_license_bound(self, subject, license_id):
         self.store.set_license_meta(
@@ -191,18 +191,23 @@ class Window(QMainWindow):
             license_token_provider=self._license_token_provider,
         )
 
+    def _active_account_row(self) -> dict:
+        return self.store.row(self.active_account_id)
+
     def license_allows_operations(self):
         if not self.license.enforce:
             return True
         if self.license.offline:
             return False
-        return self.license.operations_allowed(self.active_account_id)
+        return self.license.operations_allowed(
+            self.active_account_id, local_row=self._active_account_row(),
+        )
 
     def run_license_validate(self):
         try:
             self.license.validate_startup(self.store.list())
             for row in self.store.list():
-                state = self.license.current_state(row["id"])
+                state = self.license.current_state(row["id"], local_row=row)
                 if state and state != "offline":
                     self.store.set_license_meta(row["id"], license_status=state)
         except Exception as exc:
@@ -211,13 +216,23 @@ class Window(QMainWindow):
         self.update_license_action_hint()
         self.update_controls()
 
+    @staticmethod
+    def _is_license_action_hint(text: str) -> bool:
+        t = (text or "").strip()
+        if not t:
+            return False
+        if t.startswith("【"):
+            return True
+        return t.startswith("گام بعد:") or "اتصال لایسنس" in t
+
     def update_license_action_hint(self):
         """کوتاه‌راهنمای پایین صفحه وقتی لایسنس مانع کار است."""
         if not self.license.enforce or self.license.offline:
             return
-        state = self.license.current_state(self.active_account_id)
+        row = self._active_account_row()
+        state = self.license.current_state(self.active_account_id, local_row=row)
         if state == "allowed":
-            if self.error.text().startswith("【") or "اتصال لایسنس" in self.error.text():
+            if self._is_license_action_hint(self.error.text()):
                 self.fail("")
             return
         if self.engine.view(self.preview_page, self.status_page, PAGE_SIZE).get("busy"):
@@ -248,7 +263,8 @@ class Window(QMainWindow):
             )
             self.license_banner.show()
             return
-        state = self.license.current_state(self.active_account_id)
+        row = self._active_account_row()
+        state = self.license.current_state(self.active_account_id, local_row=row)
         login_ready = bool(self.view_cache.get("login_ready")) if hasattr(self, "view_cache") else False
         text = license_banner_for_state(state, login_ready=login_ready)
         if text:
@@ -393,7 +409,7 @@ class Window(QMainWindow):
         phone_row.addWidget(self.phone_sample_btn);phone_row.addWidget(self.phone_import_btn,1)
         rl.addLayout(phone_row)
         self.phone_csv_hint=label(
-            "ستون‌های phone و first_name (اختیاری last_name). پس از ویرایش در اکسل، CSV UTF-8 ذخیره کنید.",
+            "ستون‌های phone و first_name (اختیاری last_name). به نام هر ردیف خودکار شمارهٔ شاخص (۱، ۲، …) اضافه می‌شود تا در جست‌وجوی ایتا تکراری نباشد. CSV UTF-8 ذخیره کنید.",
             "sectionHint",
             True,
         )
@@ -1005,7 +1021,10 @@ class Window(QMainWindow):
             or (
                 self.license.enforce
                 and not self.license.offline
-                and self.license.current_state(self.active_account_id) == "need_bind"
+                and self.license.current_state(
+                    self.active_account_id, local_row=self._active_account_row()
+                )
+                == "need_bind"
             )
         )
         self.inspect_btn.setEnabled(licensed and not busy);self.preview_btn.setEnabled(licensed and not busy and not active and range_ok);self.stop_btn.setEnabled(busy)

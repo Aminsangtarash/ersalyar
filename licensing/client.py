@@ -23,11 +23,30 @@ class LicenseAPIError(ValueError):
     pass
 
 
+def infer_license_state_from_local(row: dict | None) -> str:
+    """When startup/validate has no row yet, avoid flashing need_key if key is already on disk."""
+    if not row:
+        return "need_key"
+    license_id = (row.get("license_id") or "").strip() if row.get("license_id") else ""
+    if not license_id:
+        return "need_key"
+    stored = (row.get("license_status") or "").strip().lower()
+    if stored == "allowed":
+        return "allowed"
+    if stored in ("need_bind", "pending_bind"):
+        return "need_bind"
+    subject = (row.get("bound_eitaa_subject") or "").strip()
+    if subject:
+        return "allowed"
+    return "need_bind"
+
+
 class LicenseClient:
     def __init__(self, api_base: str | None = None):
         self.api_base = (api_base or API_BASE).rstrip("/")
         self.install_path = APP / "install.json"
         self.session_validated = False
+        self.startup_validated = False
         self.offline = False
         self.last_connect_error = ""
         self.account_states: dict[str, str] = {}
@@ -160,11 +179,17 @@ class LicenseClient:
         except LicenseOfflineError:
             self.offline = True
             self.session_validated = False
+            self.startup_validated = True
             self.account_states = {str(a["id"]): "offline" for a in accounts}
             return {"offline": True, "accounts": self.account_states}
         self.offline = False
         states = result.get("accounts") or {}
         self.account_states = {str(k): str(v) for k, v in states.items()}
+        for row in accounts:
+            aid = str(row["id"])
+            if aid not in self.account_states:
+                self.account_states[aid] = infer_license_state_from_local(row)
+        self.startup_validated = True
         allowed_current = any(s == "allowed" for s in self.account_states.values())
         has_license = any(a.get("license_id") for a in accounts)
         self.session_validated = allowed_current or not has_license
@@ -186,22 +211,27 @@ class LicenseClient:
         except (LicenseOfflineError, LicenseAPIError):
             pass
 
-    def current_state(self, account_id: str) -> str:
-        return self.account_states.get(str(account_id), "need_key")
+    def current_state(self, account_id: str, local_row: dict | None = None) -> str:
+        aid = str(account_id)
+        if aid in self.account_states:
+            state = self.account_states[aid]
+            if state != "offline":
+                return state
+        return infer_license_state_from_local(local_row)
 
-    def operations_allowed(self, account_id: str) -> bool:
+    def operations_allowed(self, account_id: str, local_row: dict | None = None) -> bool:
         if not self.enforce:
             return True
         if self.offline:
             return False
-        return self.current_state(account_id) == "allowed"
+        return self.current_state(account_id, local_row=local_row) == "allowed"
 
     def needs_activation(self, row: dict) -> bool:
         if not self.enforce:
             return False
         if self.offline:
             return False
-        state = self.current_state(row["id"])
+        state = self.current_state(row["id"], local_row=row)
         if not row.get("license_id"):
             return True
         return state in ("need_key", "need_bind", "identity_mismatch", "revoked")

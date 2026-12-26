@@ -366,9 +366,33 @@ def phone_for_eitaa_form(normalized):
     return normalized
 
 
-def default_phone_first_name(normalized):
-    tail = normalized[-4:] if len(normalized) >= 4 else normalized
-    return f"کاربر{tail}"
+def phone_for_eitaa_contact_suffix(phone_raw):
+    """After fixed +98 in add-contact UI: 9xxxxxxxxx (no 0, no 98 prefix)."""
+    stored = re.sub(r"\D", "", str(phone_raw or ""))
+    if len(stored) >= 10 and re.fullmatch(r"\d{10,15}", stored):
+        normalized = stored if stored.startswith("98") else normalize_phone(stored)
+    else:
+        normalized = normalize_phone(phone_raw)
+    if normalized.startswith("98") and len(normalized) >= 12:
+        tail = normalized[2:]
+        if tail.startswith("0"):
+            tail = tail[1:]
+        if re.fullmatch(r"9\d{9}", tail):
+            return tail
+    if re.fullmatch(r"9\d{9}", normalized):
+        return normalized
+    raise ValueError("شماره برای فیلد +98 ایتا باید موبایل ۱۰ رقمی 9xxxxxxxxx باشد.")
+
+
+def phone_name_with_list_index(base: str, index: int) -> str:
+    """Unique first name in Eitaa contact/search when Excel rows share the same name."""
+    base = (base or "").strip()
+    n = max(1, int(index))
+    if not base:
+        return f"کاربر{n}"
+    if re.search(r"\s+\d{1,6}$", base):
+        return re.sub(r"\s+\d{1,6}$", f" {n}", base)
+    return f"{base} {n}"
 
 
 def read_phone_csv(path, stop=None):
@@ -394,10 +418,8 @@ def read_phone_csv(path, stop=None):
                 last_key = fields.get("last_name") or fields.get("lastname")
                 first = (raw.get(first_key) or "").strip() if first_key else ""
                 last = (raw.get(last_key) or "").strip() if last_key else ""
-                if not first:
-                    first = default_phone_first_name(normalized)
-                if not last:
-                    last = ""
+                rank = len(rows) + 1
+                first = phone_name_with_list_index(first, rank)
                 display = first if not last else f"{first} {last}".strip()
                 rows.append(
                     {
@@ -406,7 +428,7 @@ def read_phone_csv(path, stop=None):
                         "first_name": first,
                         "last_name": last,
                         "name": display,
-                        "rank": len(rows) + 1,
+                        "rank": rank,
                     }
                 )
             except ValueError as exc:
@@ -759,7 +781,13 @@ class Application:
             return
         if client.offline:
             raise ValueError("برای استفاده از برنامه اینترنت را وصل کنید و «تلاش مجدد» را بزنید.")
-        state = client.current_state(self.account_id)
+        local = {
+            "id": self.account_id,
+            "license_id": self.license_id,
+            "bound_eitaa_subject": self.bound_eitaa_subject,
+            "license_status": "",
+        }
+        state = client.current_state(self.account_id, local_row=local)
         if state == "allowed":
             return
         if state == "need_key":
@@ -795,7 +823,7 @@ class Application:
         if observed != expected:
             if self.license_id and self.license_client:
                 self.license_client.report_identity_mismatch(self.license_id, observed, expected)
-                self.license_client.account_states[self.account_id] = "identity_mismatch"
+                self.license_client.account_states[str(self.account_id)] = "identity_mismatch"
             raise RuntimeError("اکانت ایتا با لایسنس این حساب یکی نیست؛ کلید فعال‌سازی جدید لازم است.")
 
     def complete_license_bind(self, page):
@@ -803,7 +831,12 @@ class Application:
         if client is None or not client.enforce or not self.license_id:
             return
         subject = self.resolve_signed_in_subject(page)
-        state = client.current_state(self.account_id)
+        local = {
+            "id": self.account_id,
+            "license_id": self.license_id,
+            "bound_eitaa_subject": self.bound_eitaa_subject,
+        }
+        state = client.current_state(self.account_id, local_row=local)
         if state == "allowed":
             if self.bound_eitaa_subject and str(self.bound_eitaa_subject) == subject:
                 self.verify_bound_identity(page)
@@ -815,7 +848,7 @@ class Application:
         bound = result.get("bound_eitaa_subject") or subject
         self.bound_eitaa_subject = bound
         client.clear_pending_token()
-        client.account_states[self.account_id] = "allowed"
+        client.account_states[str(self.account_id)] = "allowed"
         if self.on_license_bound:
             self.on_license_bound(bound, result.get("license_id") or self.license_id)
 
@@ -1493,6 +1526,11 @@ class Application:
                     if self._is_fatal_send_error(exc):
                         raise
                     self._record_skip(person, exc)
+                    if phone_list:
+                        try:
+                            self._dismiss_add_contact_overlay(page)
+                        except Exception:
+                            pass
                     chats = self.ensure_personal_tab(page, network, wait_list=False)
                     continue
             with self.mutex:
@@ -1814,8 +1852,12 @@ class Application:
         if last:
             self._set_contenteditable(page, ".popup-container .input-field-last-name .input-field-input", last)
             page.wait_for_timeout(120)
-        phone_local = phone_for_eitaa_form(phone)
-        self._set_contenteditable(page, ".popup-container .input-field-phone .input-field-input", phone_local)
+        suffix = phone_for_eitaa_contact_suffix(phone)
+        phone_el = page.locator(".popup-container .input-field-phone .input-field-input").first
+        phone_el.click(timeout=5000)
+        page.wait_for_timeout(120)
+        page.keyboard.press("End")
+        page.keyboard.type(suffix, delay=25)
         page.wait_for_timeout(200)
 
     def _click_add_contact_confirm(self, page):
@@ -1832,6 +1874,46 @@ class Application:
         if self._click_by_text(page, r"^افزودن$", scope=".popup-container"):
             return True
         raise RuntimeError("دکمه «افزودن» در دیالوگ مخاطب فعال نشد؛ نام و شماره را بررسی کنید.")
+
+    def _visible_toast_text(self, page):
+        try:
+            return page.evaluate(
+                """() => {
+                    const t = document.querySelector('.toasts-container .toast.is-visible, .toast.is-visible');
+                    return t ? (t.innerText || t.textContent || '').trim() : '';
+                }"""
+            )
+        except Exception:
+            return ""
+
+    def _dismiss_add_contact_overlay(self, page):
+        try:
+            close = page.locator(".popup-container .popup-close:visible")
+            if close.count() >= 1:
+                close.first.click(timeout=2000)
+        except Exception:
+            pass
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(350)
+
+    def _wait_add_contact_after_submit(self, page, network):
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            self.check(page, network)
+            toast = self._visible_toast_text(page)
+            if toast:
+                return toast
+            if page.locator(".popup-container:visible").count() == 0:
+                page.wait_for_timeout(250)
+                toast = self._visible_toast_text(page)
+                return toast
+            page.wait_for_timeout(200)
+        toast = self._visible_toast_text(page)
+        if toast:
+            return toast
+        if page.locator(".popup-container:visible").count() >= 1:
+            return self._visible_toast_text(page) or "افزودن مخاطب تکمیل نشد (دیالوگ باز مانده)."
+        return ""
 
     def _open_phone_new_private_chat(self, page):
         if self._phone_new_chat_ready:
@@ -1914,8 +1996,16 @@ class Application:
         self._fill_add_contact_popup(page, phone=person.get("phone") or person["id"], first=first, last=last)
         page.wait_for_timeout(350)
         self._click_add_contact_confirm(page)
-        page.wait_for_timeout(900)
-        query = first or person.get("name") or form_phone
+        toast = self._wait_add_contact_after_submit(page, network)
+        if toast:
+            self._dismiss_add_contact_overlay(page)
+            raise RuntimeError(toast)
+        page.wait_for_timeout(400)
+        toast = self._visible_toast_text(page)
+        if toast:
+            self._dismiss_add_contact_overlay(page)
+            raise RuntimeError(toast)
+        query = person.get("name") or first or form_phone
         try:
             row, peer_id = self._search_new_private_chat(page, network, query)
         except Exception as first_exc:
