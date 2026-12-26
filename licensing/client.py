@@ -121,16 +121,21 @@ class LicenseClient:
         subject = (eitaa_subject or "").strip()
         if not subject:
             raise LicenseAPIError("شناسه حساب ایتا شناسایی نشد.")
-        payload = {"eitaa_subject": subject, "install_id": self.install_id()}
-        token = (license_token or "").strip()
-        if token:
-            payload["license_token"] = token
+        install_id = self.install_id()
         lid = (license_id or "").strip()
         if lid:
-            payload["license_id"] = lid
-        if not token and not lid:
-            raise LicenseAPIError("اطلاعات اتصال لایسنس کافی نیست.")
-        return self._post("/v1/accounts/bind", payload)
+            # توکن منقضی نفرست؛ سرور با license_id + install_id برای pending_bind قبول می‌کند.
+            return self._post(
+                "/v1/accounts/bind",
+                {"eitaa_subject": subject, "install_id": install_id, "license_id": lid},
+            )
+        token = (license_token or "").strip()
+        if token:
+            return self._post(
+                "/v1/accounts/bind",
+                {"eitaa_subject": subject, "install_id": install_id, "license_token": token},
+            )
+        raise LicenseAPIError("اطلاعات اتصال لایسنس کافی نیست؛ کلید را دوباره فعال کنید.")
 
     def validate_startup(self, accounts: list[dict]) -> dict:
         if not self.enforce:

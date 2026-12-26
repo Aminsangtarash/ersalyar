@@ -39,12 +39,20 @@ from core import (
     DuplicateRecipientsError,
 )
 from licensing.client import LicenseAPIError, LicenseClient, LicenseOfflineError
+from licensing.user_messages import explain_license_error, license_banner_for_state, license_offline_banner
 from licensing.config import API_BASE
 
 RESOURCES = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 STATUS_LABEL = {"pending":"در انتظار", "sending":"در حال ارسال", "submitted":"ثبت ارسال", "unknown":"نامشخص", "cancelled":"لغو شده"}
 STATUS_COLOR = {"pending":"#64748b", "sending":"#a16207", "submitted":"#147d58", "unknown":"#b45309", "cancelled":"#87919f"}
 DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+
+def _looks_like_license_issue(text: str) -> bool:
+    keys = ("لایسنس", "توکن", "فعال‌سازی", "شناسه حساب ایتا", "کلید", "سرور لایسنس", "اتصال لایسنس")
+    return any(k in text for k in keys)
+
+
 PHONE_LIST_DISCLAIMER = (
     "ارسال پیام به شماره‌های ناشناس و افزودن مخاطب از طریق خودکارسازی ممکن است "
     "با سیاست‌های ایتا ناسازگار باشد و به محدودیت یا مسدود شدن حساب منجر شود. "
@@ -200,7 +208,32 @@ class Window(QMainWindow):
         except Exception as exc:
             self.fail(exc)
         self.update_license_banner()
+        self.update_license_action_hint()
         self.update_controls()
+
+    def update_license_action_hint(self):
+        """کوتاه‌راهنمای پایین صفحه وقتی لایسنس مانع کار است."""
+        if not self.license.enforce or self.license.offline:
+            return
+        state = self.license.current_state(self.active_account_id)
+        if state == "allowed":
+            if self.error.text().startswith("【") or "اتصال لایسنس" in self.error.text():
+                self.fail("")
+            return
+        if self.engine.view(self.preview_page, self.status_page, PAGE_SIZE).get("busy"):
+            return
+        short = {
+            "need_key": "گام بعد: «فعال‌سازی کلید» را بزنید.",
+            "need_bind": (
+                "گام بعد: «ورود به حساب (ذخیره شده)» را دوباره بزنید."
+                if self.view_cache.get("login_ready")
+                else "گام بعد: «ورود به حساب» را بزنید و در مرورگر وارد ایتا شوید."
+            ),
+            "identity_mismatch": "اکانت مرورگر با لایسنس یکی نیست؛ کلید جدید یا همان اکانت قبلی.",
+            "revoked": "لایسنس باطل شده؛ با پشتیبانی تماس بگیرید.",
+        }.get(state, "")
+        if short and not self.error.isVisible():
+            self.fail(short)
 
     def update_license_banner(self):
         if not hasattr(self, "license_banner"):
@@ -211,25 +244,13 @@ class Window(QMainWindow):
         if self.license.offline:
             extra = self.license.last_connect_error or self.license.api_base
             self.license_banner.setText(
-                "به سرور لایسنس وصل نشد (لزوماً به‌خاطر قطع اینترنت نیست). "
-                "کنار EXE فایل license_api.txt با آدرس https://دامنه-لایسنس باشد، یا برنامه را دوباره با آدرس درست build کنید. "
-                f"({extra}) سپس «تلاش مجدد»."
+                license_offline_banner(api_base=self.license.api_base, extra=extra)
             )
             self.license_banner.show()
             return
         state = self.license.current_state(self.active_account_id)
-        messages = {
-            "need_key": "برای این حساب کلید فعال‌سازی یکبارمصرف لازم است.",
-            "need_bind": (
-                "کلید ثبت شد؛ لایسنس هنوز به حساب ایتا وصل نشده است. "
-                "دوباره «ورود به حساب» را بزنید (حتی اگر ذخیره شده باشد) تا اتصال کامل شود. "
-                "اگر خطا ماند، همان کلید را دوباره در «فعال‌سازی» وارد کنید."
-            ),
-            "identity_mismatch": "اکانت ایتا عوض شده است. کلید فعال‌سازی جدید لازم است.",
-            "revoked": "لایسنس این حساب لغو شده است.",
-            "allowed": "",
-        }
-        text = messages.get(state, "")
+        login_ready = bool(self.view_cache.get("login_ready")) if hasattr(self, "view_cache") else False
+        text = license_banner_for_state(state, login_ready=login_ready)
         if text:
             self.license_banner.setText(text)
             self.license_banner.show()
@@ -265,7 +286,11 @@ class Window(QMainWindow):
             QMessageBox.information(
                 self,
                 "فعال‌سازی",
-                "کلید ثبت شد. اکنون وارد همان حساب ایتا شوید تا لایسنس به حساب متصل شود.",
+                "کلید ثبت شد.\n\n"
+                "مرحله بعد:\n"
+                "۱) «ورود به حساب» را بزنید.\n"
+                "۲) در مرورگر همان اکانت ایتا را باز کنید.\n"
+                "۳) صبر کنید تا در گزارش بنویسد «ورود و اتصال لایسنس تکمیل شد».",
             )
         except LicenseOfflineError as exc:
             self.license.offline = True
@@ -428,8 +453,18 @@ class Window(QMainWindow):
         self.activate_btn=button("فعال‌سازی کلید","primary");self.activate_btn.clicked.connect(self.activate_current_account);fr.addWidget(self.activate_btn)
         fr.addWidget(self.stop_btn);fr.addWidget(self.cancel_btn);fr.addWidget(self.resume_btn);fr.addWidget(self.send_all_btn);fr.addWidget(self.send_btn);fl.addLayout(fr);outer.addWidget(footer)
 
-    def fail(self,message):
-        self.error.setText(str(message));self.error.setVisible(bool(message))
+    def fail(self, message):
+        if message in (None, ""):
+            self.error.setText("")
+            self.error.setVisible(False)
+            return
+        if isinstance(message, (LicenseAPIError, LicenseOfflineError)):
+            text = explain_license_error(message)
+        else:
+            raw = str(message)
+            text = explain_license_error(raw) if _looks_like_license_issue(raw) else raw
+        self.error.setText(text)
+        self.error.setVisible(bool(text))
 
     def perform(self, function):
         self.fail("")
@@ -1042,6 +1077,7 @@ class Window(QMainWindow):
             self.manual_sent.setText("تأیید رضایت و آماده‌سازی" if consent_review else "پیام ارسال شد" if text_review else "فایل ارسال شد")
             self.manual_not.setText("رد و ادامه" if consent_review else "ارسال نکردم")
         self.update_license_banner()
+        self.update_license_action_hint()
         self.update_controls()
         if self.close_when_idle and not v.get("busy"):self.close()
 

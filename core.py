@@ -766,7 +766,9 @@ class Application:
         if state == "need_bind":
             if allow_pending_bind:
                 return
-            raise ValueError("پس از فعال‌سازی، وارد حساب ایتا شوید تا لایسنس متصل شود.")
+            raise ValueError(
+                "لایسنس هنوز وصل نشده است. «ورود به حساب» را بزنید؛ راهنمای مرحله‌به‌مرحله بالای صفحه را دنبال کنید."
+            )
         if state == "identity_mismatch":
             raise ValueError("اکانت ایتا عوض شده است؛ کلید فعال‌سازی جدید لازم است.")
         if state == "revoked":
@@ -808,12 +810,7 @@ class Application:
             if self.on_license_bound:
                 self.on_license_bound(subject, self.license_id)
             return
-        token = None
-        if self.license_token_provider:
-            token = self.license_token_provider()
-        if not token:
-            token = client.peek_pending_token()
-        result = client.bind(token, subject, license_id=self.license_id)
+        result = client.bind(None, subject, license_id=self.license_id)
         bound = result.get("bound_eitaa_subject") or subject
         self.bound_eitaa_subject = bound
         client.clear_pending_token()
@@ -892,10 +889,24 @@ class Application:
             while time.monotonic() < deadline:
                 self.check(page, network)
                 if page.locator(TAB).first.is_visible():
-                    self.complete_license_bind(page)
+                    bind_ok = True
+                    try:
+                        self.complete_license_bind(page)
+                    except Exception as exc:
+                        bind_ok = False
+                        from licensing.user_messages import explain_license_error
+
+                        self.log("ورود ایتا: OK | اتصال لایسنس: ناموفق")
+                        self.log(explain_license_error(exc))
                     with self.mutex:
                         self.login_ready = True
-                    self.log("ورود شناسایی شد؛ نشست در پروفایل محلی ذخیره شد.")
+                    if bind_ok:
+                        self.log("✓ ورود و اتصال لایسنس تکمیل شد. می‌توانید ارسال را شروع کنید.")
+                    else:
+                        self.log(
+                            "✓ نشست مرورگر ذخیره شد (دکمه «ذخیره شده»). "
+                            "گام بعد: راهنمای بالای صفحه را بخوانید و «ورود به حساب» را یک بار دیگر بزنید."
+                        )
                     return
                 page.wait_for_timeout(500)
             raise RuntimeError("زمان انتظار ورود پایان یافت.")
