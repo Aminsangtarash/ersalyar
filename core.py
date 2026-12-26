@@ -465,6 +465,7 @@ class Application:
         self.preview_source = "personal"
         self.state = None
         self.login_ready = False
+        self._phone_new_chat_ready = False
         self.load()
 
     def log(self, message):
@@ -1458,6 +1459,8 @@ class Application:
             chats = self.personal(page, network)
             imported=self.state.get("source")=="consent_csv"
             phone_list=self.state.get("source")=="phone_list"
+            if phone_list:
+                self._phone_new_chat_ready = False
             for person in self.state["recipients"]:
                 if person["status"] in ("submitted", "cancelled"):
                     continue
@@ -1753,7 +1756,7 @@ class Application:
         return None
 
     def _fill_visible_inputs(self, page, values):
-        """Fill tel then text inputs in visible overlays (add-contact dialog)."""
+        """Fill legacy input/textarea overlays."""
         page.evaluate(
             """([vals]) => {
                 const vis = (el) => {
@@ -1784,6 +1787,115 @@ class Application:
             values,
         )
 
+    def _set_contenteditable(self, page, selector, text):
+        text = str(text or "")
+        page.evaluate(
+            """([sel, value]) => {
+                const el = document.querySelector(sel);
+                if (!el) return false;
+                el.focus();
+                el.textContent = '';
+                el.dispatchEvent(new InputEvent('input', {bubbles: true}));
+                if (value) {
+                    el.textContent = value;
+                    el.dispatchEvent(new InputEvent('input', {bubbles: true}));
+                    el.dispatchEvent(new Event('change', {bubbles: true}));
+                }
+                return true;
+            }""",
+            [selector, text],
+        )
+
+    def _fill_add_contact_popup(self, page, *, phone: str, first: str, last: str):
+        popup = page.locator(".popup-container:visible")
+        popup.first.wait_for(state="visible", timeout=12000)
+        self._set_contenteditable(page, ".popup-container .input-field-name .input-field-input", first)
+        page.wait_for_timeout(120)
+        if last:
+            self._set_contenteditable(page, ".popup-container .input-field-last-name .input-field-input", last)
+            page.wait_for_timeout(120)
+        phone_local = phone_for_eitaa_form(phone)
+        self._set_contenteditable(page, ".popup-container .input-field-phone .input-field-input", phone_local)
+        page.wait_for_timeout(200)
+
+    def _click_add_contact_confirm(self, page):
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            btn = page.locator(
+                ".popup-container .popup-header button.btn-primary:not([disabled]), "
+                ".popup-container button.btn-primary.btn-color-primary:not([disabled])"
+            )
+            if btn.count() >= 1:
+                btn.first.click(timeout=5000)
+                return True
+            page.wait_for_timeout(250)
+        if self._click_by_text(page, r"^افزودن$", scope=".popup-container"):
+            return True
+        raise RuntimeError("دکمه «افزودن» در دیالوگ مخاطب فعال نشد؛ نام و شماره را بررسی کنید.")
+
+    def _open_phone_new_private_chat(self, page):
+        if self._phone_new_chat_ready:
+            return
+        fab = page.locator(
+            "#new-menu:visible, button#new-menu:visible, "
+            "button.btn-new-menu.btn-circle:visible, button[aria-label*='گفتگوی خصوصی جدید']:visible"
+        )
+        if fab.count() == 0:
+            if not self._click_visible_selectors(
+                page,
+                (".btn-new-menu:visible", "button.btn-circle.btn-menu-toggle:visible"),
+            ):
+                raise RuntimeError("دکمه شناور «منوی جدید» (#new-menu) پیدا نشد.")
+        else:
+            fab.first.click(timeout=8000)
+        page.wait_for_timeout(500)
+        private = page.locator(".menu-item-new-private-chat:visible, .btn-menu-item.menu-item-new-private-chat:visible")
+        if private.count() >= 1:
+            private.first.click(timeout=6000)
+        elif not self._click_by_text(page, r"گفتگوی خصوصی جدید"):
+            raise RuntimeError("گزینه «گفتگوی خصوصی جدید» در منو پیدا نشد.")
+        page.wait_for_timeout(600)
+        self._phone_new_chat_ready = True
+        self.log("صفحه «گفتگوی خصوصی جدید» باز شد.")
+
+    def _click_contacts_add_fab(self, page):
+        add_btn = page.locator(
+            "button.contacts-add:visible, .contacts-add.is-visible:visible, "
+            "button[aria-label='افزودن']:visible, button[aria-label*='افزودن']:visible"
+        )
+        if add_btn.count() == 0:
+            raise RuntimeError("دکمه شناور «افزودن مخاطب» (contacts-add) پیدا نشد.")
+        add_btn.first.click(timeout=8000)
+        page.wait_for_timeout(450)
+
+    def _search_new_private_chat(self, page, network, query):
+        query = norm(str(query))
+        if not query:
+            raise RuntimeError("عبارت جست‌وجو خالی است.")
+        inp = page.locator(
+            ".input-search-input:visible, .input-search .input-field-input:visible, "
+            "#input-field-2:visible"
+        ).first
+        inp.wait_for(state="visible", timeout=10000)
+        inp.click(timeout=4000)
+        inp.fill("", timeout=3000)
+        inp.fill(query, timeout=5000)
+        page.wait_for_timeout(700)
+        target = page.locator("a.chatlist-chat[data-peer-id]")
+        deadline = time.monotonic() + 22
+        while time.monotonic() < deadline:
+            self.check(page, network)
+            if target.count() >= 1:
+                row = target.first
+                peer_id = row.get_attribute("data-peer-id")
+                row.click(timeout=5000)
+                page.wait_for_timeout(500)
+                peer_id = peer_id or self._capture_open_peer_id(page, 4000)
+                if peer_id:
+                    return row, str(peer_id)
+            page.wait_for_timeout(250)
+        raise RuntimeError("مخاطب پس از افزودن در جست‌وجوی گفتگوی جدید دیده نشد.")
+
     def open_chat_for_phone_contact(self, page, network, person, chats):
         if person.get("peer_id"):
             proxy = dict(person)
@@ -1793,47 +1905,23 @@ class Application:
             )
         self.log(f"افزودن/باز کردن مخاطب برای {person.get('name')} · {person.get('phone') or person.get('id')}…")
         chats = self.ensure_personal_tab(page, network)
-        page.wait_for_timeout(400)
-        fab_selectors = (
-            ".btn-circle.btn-menu-toggle:visible",
-            "button.btn-circle.btn-menu-toggle:visible",
-            ".chatlist-container .btn-circle:visible",
-            ".folders-tabs-scrollable + .btn-circle:visible",
-            "button.btn-circle:visible",
-        )
-        if not self._click_visible_selectors(page, fab_selectors):
-            if not self._click_by_text(page, r"منوی جدید|گفتگوی جدید|new"):
-                raise RuntimeError("دکمه منوی شناور ایتا پیدا نشد.")
-        page.wait_for_timeout(500)
-        if not self._click_by_text(page, r"گفتگوی خصوصی جدید|خصوصی جدید|private"):
-            if not self._click_by_text(page, r"گفتگو|chat"):
-                raise RuntimeError("گزینه «گفتگوی خصوصی جدید» در منو پیدا نشد.")
-        page.wait_for_timeout(600)
-        add_selectors = (
-            ".btn-circle:visible",
-            "button[aria-label*='Add']:visible",
-            "button[aria-label*='افزودن']:visible",
-        )
-        if not self._click_visible_selectors(page, add_selectors):
-            if not self._click_by_text(page, r"افزودن|جستجو|add|search"):
-                self.log("دکمه افزودن/جستجو در گفتگوی جدید دیده نشد؛ مستقیم به فرم می‌رویم.")
-        page.wait_for_timeout(450)
+        page.wait_for_timeout(350)
+        self._open_phone_new_private_chat(page)
+        self._click_contacts_add_fab(page)
         form_phone = phone_for_eitaa_form(person.get("phone") or person["id"])
-        self._fill_visible_inputs(
-            page,
-            {"phone": form_phone, "first": person.get("first_name") or person.get("name"), "last": person.get("last_name") or ""},
-        )
-        page.wait_for_timeout(300)
-        if not self._click_by_text(page, r"^افزودن$|add contact|اضافه"):
-            self._click_by_text(page, r"افزودن|add")
-        page.wait_for_timeout(700)
-        query = person.get("name") or form_phone
+        first = (person.get("first_name") or person.get("name") or "").strip()
+        last = (person.get("last_name") or "").strip()
+        self._fill_add_contact_popup(page, phone=person.get("phone") or person["id"], first=first, last=last)
+        page.wait_for_timeout(350)
+        self._click_add_contact_confirm(page)
+        page.wait_for_timeout(900)
+        query = first or person.get("name") or form_phone
         try:
-            row, peer_id = self._open_first_search_chat(page, network, query)
+            row, peer_id = self._search_new_private_chat(page, network, query)
         except Exception as first_exc:
             self.log("جست‌وجو با نام ناموفق؛ با شماره دوباره امتحان می‌شود.")
             try:
-                row, peer_id = self._open_first_search_chat(page, network, form_phone)
+                row, peer_id = self._search_new_private_chat(page, network, form_phone)
             except Exception as exc:
                 raise RuntimeError(f"مخاطب پس از افزودن در جست‌وجو پیدا نشد: {first_exc}") from exc
         if not peer_id:
