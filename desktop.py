@@ -416,6 +416,20 @@ class Window(QMainWindow):
         self.phone_import_btn.clicked.connect(self.import_phone_list_csv)
         phone_row.addWidget(self.phone_sample_btn);phone_row.addWidget(self.phone_import_btn,1)
         rl.addLayout(phone_row)
+        channel_row=QHBoxLayout();channel_row.setSpacing(8)
+        self.admin_channels_btn=button("دریافت کانال‌های مدیر")
+        self.admin_channels_btn.clicked.connect(self.request_admin_channels)
+        self.send_channel_subscribers_btn=button("ارسال به همه مشترکین کانال‌های انتخاب‌شده","primary")
+        self.send_channel_subscribers_btn.clicked.connect(self.send_channel_subscribers)
+        channel_row.addWidget(self.admin_channels_btn)
+        channel_row.addWidget(self.send_channel_subscribers_btn,1)
+        rl.addLayout(channel_row)
+        self.channel_hint=label(
+            "تب «مدیر» ایتا: کانال‌ها را انتخاب کنید، سپس بدون فهرست مشترک، پیام به همه مشترکین هر کانال ارسال می‌شود. مسدودی و شاخص لغو (مثلاً ۱۲) رعایت می‌شود.",
+            "sectionHint",
+            True,
+        )
+        rl.addWidget(self.channel_hint)
         self.phone_csv_hint=label(
             "فایل Excel (.xlsx) یا CSV UTF-8 — ستون phone؛ first_name، last_name و index (شاخص) اختیاری.",
             "sectionHint",
@@ -681,6 +695,60 @@ class Window(QMainWindow):
         self.preview_token=None;self.preview_items=[];self.checked_ids.clear();self.preview_page=0;self.rendered_preview_page=None;self.render_preview([])
         self.perform(lambda:self.engine.begin("دریافت بازه",lambda:self.engine.discover(first,last)))
 
+    def request_admin_channels(self):
+        if not self.license_allows_operations():
+            self.fail("برای دریافت کانال‌ها، لایسنس و اتصال اینترنت را بررسی کنید.")
+            return
+        if self.engine.view(self.preview_page, self.status_page, PAGE_SIZE).get("busy"):
+            return
+        with self.engine.mutex:
+            self.engine.preview = []
+            self.engine.preview_token = None
+            self.engine.preview_source = "personal"
+        self.preview_token = None
+        self.preview_items = []
+        self.checked_ids.clear()
+        self.preview_page = 0
+        self.rendered_preview_page = None
+        self.render_preview([])
+        self.perform(lambda: self.engine.begin("دریافت کانال‌های مدیر", self.engine.discover_admin_channels))
+
+    def send_channel_subscribers(self):
+        if not self.license_allows_operations():
+            self.fail("برای ارسال، لایسنس را بررسی کنید.")
+            return
+        if self.view_cache.get("preview_source") != "admin_channels":
+            self.fail("ابتدا «دریافت کانال‌های مدیر» را بزنید و کانال‌ها را انتخاب کنید.")
+            return
+        ids = self.selected_ids()
+        if not ids:
+            self.fail("حداقل یک کانال را انتخاب کنید.")
+            return
+        has_content = bool(self.media_file) if self.kind() != "text" else bool(self.message.toPlainText().strip())
+        if not has_content:
+            self.fail("ابتدا متن یا رسانه پیام را مشخص کنید.")
+            return
+        prompt = (
+            f"{fa(len(ids))} کانال انتخاب شده است.\n"
+            "برنامه برای هر کانال همه مشترکین را (با اسکرول) یکی‌یکی باز می‌کند و پیام را ارسال می‌کند.\n"
+            "کسانی که در لیست مسدودی برنامه هستند یا آخرین پیامشان شاخص لغو است، رد می‌شوند.\nادامه می‌دهید؟"
+        )
+        if QMessageBox.question(self, "ارسال به مشترکین کانال", prompt) != QMessageBox.Yes:
+            return
+        payload = {
+            "preview_token": self.view_cache.get("preview_token"),
+            "channel_ids": ids,
+            "reviewed_recipients": True,
+            "message": self.message.toPlainText(),
+            "media_type": self.kind(),
+            "media_path": str(self.media_file) if self.kind() != "text" and self.media_file else None,
+        }
+        try:
+            self.engine.prepare_channel_subscribers(payload)
+        except Exception as exc:
+            self.fail(exc)
+        self.refresh()
+
     def change_preview_page(self,delta):
         n=self.view_cache.get("preview_pages",1)
         self.preview_page=max(0,min(self.preview_page+delta,n-1));self.refresh()
@@ -784,6 +852,8 @@ class Window(QMainWindow):
                     if r.get("peer_id"):
                         tip+=" | شناسه ایتا: "+str(r["peer_id"])
                     item.setToolTip(tip)
+                elif r.get("channel_name"):
+                    item.setToolTip("کانال: "+str(r["channel_name"])+" | شناسه: "+str(r["id"]))
             self.people.addItem(item)
         self.people.blockSignals(False);self.empty_hint.setVisible(not items);self.people.setVisible(bool(items))
         self.filter_people(self.search_people.text());self.update_controls()
@@ -1009,8 +1079,16 @@ class Window(QMainWindow):
         unresolved=bool(summary.get("sending",0) or summary.get("unknown",0));has_content=bool(self.media_file) if self.kind()!="text" else bool(self.message.toPlainText().strip());sel=len(self.checked_ids)
         imported=v.get("preview_source")=="consent_csv"
         phone_list=v.get("preview_source")=="phone_list"
+        admin_channels=v.get("preview_source")=="admin_channels"
+        channel_active=(state.get("source")=="channel_subscribers")
         self.selection_count.setText(f"{fa(sel)} انتخاب شده از {fa(v.get('preview_total',0))} ردیف")
-        if phone_list:
+        if admin_channels:
+            self.source_hint.setText("کانال‌های تب مدیر · کانال‌ها را تیک بزنید و «ارسال به همه مشترکین» را بزنید.")
+            self.review_note.setText("لیست مشترک در برنامه نمایش داده نمی‌شود؛ مسدودی و شاخص لغو هنگام ارسال اعمال می‌شود.")
+        elif channel_active:
+            self.source_hint.setText("ارسال به مشترکین کانال در جریان یا گزارش‌شده است.")
+            self.review_note.setText("جزئیات هر مشترک در گزارش وضعیت پایین نمایش داده می‌شود.")
+        elif phone_list:
             self.source_hint.setText("لیست شماره CSV · افزودن مخاطب و ارسال خودکار در ایتا")
             self.review_note.setText("هشدار مسئولیت را بخوانید. گیرندگان را انتخاب کنید و «شروع ارسال» را بزنید.")
         elif imported:
@@ -1028,9 +1106,15 @@ class Window(QMainWindow):
         has_queue = walking or bool(summary.get("pending", 0)) or bool(summary.get("unknown", 0))
         show_resume = paused and has_queue and not unresolved
         show_cancel = paused and has_queue and not summary.get("sending", 0)
-        self.send_btn.setEnabled(licensed and not busy and not active and bool(v.get("preview_token")) and has_content and sel>=1 and (imported or phone_list or sel<=MAX_RECIPIENTS))
+        self.send_btn.setEnabled(licensed and not busy and not active and bool(v.get("preview_token")) and has_content and sel>=1 and (imported or phone_list or sel<=MAX_RECIPIENTS) and not admin_channels)
         self.phone_import_btn.setEnabled(licensed and not busy)
         self.phone_sample_btn.setEnabled(not busy)
+        if hasattr(self, "admin_channels_btn"):
+            self.admin_channels_btn.setEnabled(licensed and not busy and not active)
+        if hasattr(self, "send_channel_subscribers_btn"):
+            self.send_channel_subscribers_btn.setEnabled(
+                licensed and not busy and not active and has_content and admin_channels and bool(v.get("preview_token")) and sel >= 1
+            )
         self.send_all_btn.setEnabled(licensed and not busy and not active and has_content)
         self.login_btn.setEnabled(
             licensed

@@ -34,9 +34,8 @@ MEDIA_EXTENSIONS = {"image": {".png", ".jpg", ".jpeg", ".webp"}, "video": {".mp4
 MEDIA_LABELS = {"image": "تصویر", "video": "ویدیو", "audio": "فایل صوتی"}
 DEFAULT_OPT_OUT_TOKEN = "12"
 OPT_OUT_FOOTER_PREFIX = "برای لغو "
-# Same line: Eitaa's contenteditable insertText drops "\n", then short-message
-# verify refuses the draft and never clicks send.
-OPT_OUT_FOOTER_JOIN = "  "
+# Next line via insertLineBreak in write_editor — raw "\n" in insertText is dropped.
+OPT_OUT_FOOTER_JOIN = "\n"
 
 
 def opt_out_footer_suffix(token: str) -> str:
@@ -55,8 +54,21 @@ def compose_message_with_opt_out(body: str, token: str, append_footer: bool) -> 
 
 
 PERSONAL_FILTER_ID = "10"
+ADMIN_FILTER_ID = "15"
 TAB = f'[role="tab"][data-filter-id="{PERSONAL_FILTER_ID}"]'
+ADMIN_TAB = (
+    f'[role="tab"][data-filter-id="{ADMIN_FILTER_ID}"], '
+    f'.menu-horizontal-div-item[data-filter-id="{ADMIN_FILTER_ID}"]'
+)
+ADMIN_CHANNEL_ROW = (
+    'ul.chatlist[aria-label*="مدیر"] a.chatlist-chat[data-peer-id^="-"], '
+    'ul.chatlist[aria-label*="مدیر"] a.chatlist-chat[href^="#-"]'
+)
 CHAT_LIST = 'ul[aria-label="Chats: شخصی"]:visible'
+ADMIN_CHAT_LIST = (
+    'ul.chatlist.virtual-chatlist[aria-label*="Chats: مدیر"]:visible, '
+    'ul.chatlist[aria-label*="مدیر"]:visible'
+)
 ROWS = 'a.chatlist-chat[data-peer-id]'
 MAIN_SEARCH_TOGGLE = "#main-search"
 SEARCH_INPUT = (
@@ -98,6 +110,259 @@ LIST_ROWS_JS = r"""ul => {
         })
         .filter(p=>/^-?\d+$/.test(p.id))
         .sort((a,b)=>a.pos-b.pos);
+}"""
+ADMIN_LIST_ROWS_JS = r"""ul => {
+    const top = ul.getBoundingClientRect().top;
+    const parseId = (el) => {
+        let id = el.getAttribute('data-peer-id') || '';
+        if (/^-\\d+$/.test(id)) return id;
+        const h = el.getAttribute('href') || '';
+        const m = h.match(/^#(-\\d+)$/);
+        return m ? m[1] : '';
+    };
+    const rows = [];
+    for (const el of ul.querySelectorAll('a.chatlist-chat')) {
+        const id = parseId(el);
+        if (!/^-\\d+$/.test(id)) continue;
+        const title = el.querySelector('.dialog-title .peer-title, .user-title .peer-title, .peer-title');
+        let name = (title?.innerText || title?.textContent || '').trim();
+        if (!name) {
+            const labelled = (el.getAttribute('aria-labelledby') || '').split(/\\s+/)[0];
+            const node = labelled && document.getElementById(labelled);
+            name = (node?.innerText || node?.textContent || '').trim();
+        }
+        if (!name) name = 'کانال ' + id;
+        const box = el.getBoundingClientRect();
+        rows.push({id, name, eligible: true, pos: Math.round((box.top || 0) - top)});
+    }
+    rows.sort((a, b) => a.pos - b.pos);
+    return rows;
+}"""
+ADMIN_LIST_EVAL = r"""(req) => {
+    const FILTER = '15';
+    const vis = (el) => {
+        const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+        return r.width > 2 && r.height > 2 && s.display !== 'none' && s.visibility !== 'hidden';
+    };
+    const adminContext = () => {
+        const tab = document.querySelector(`[role="tab"][data-filter-id="${FILTER}"]`);
+        const selected = tab && tab.getAttribute('aria-selected') === 'true';
+        let panel = null;
+        if (tab) {
+            const pid = tab.getAttribute('aria-controls');
+            if (pid) panel = document.getElementById(pid);
+        }
+        if (!panel) {
+            panel = document.querySelector('.horizontal-menu-panel.active, .folders-container .active, #column-left');
+        }
+        if (!panel) panel = document.querySelector('#column-left');
+        if (!panel) panel = document.body;
+        const left = document.querySelector('#column-left');
+        return {tab, selected, panel, left};
+    };
+    const parseChannelId = (el) => {
+        let id = (el.getAttribute && el.getAttribute('data-peer-id')) || el.dataset?.peerId || '';
+        if (id && /^-\\d+$/.test(id)) return id;
+        const href = (el.getAttribute && el.getAttribute('href')) || '';
+        const hm = href.match(/^#(-\\d+)$/);
+        if (hm) return hm[1];
+        const inner = el.querySelector && el.querySelector('[data-peer-id^="-"]');
+        if (inner) {
+            id = inner.getAttribute('data-peer-id') || '';
+            if (/^-\\d+$/.test(id)) return id;
+        }
+        return '';
+    };
+    const rowName = (el) => {
+        const pick = (sel) => {
+            const node = el.querySelector(sel);
+            if (!node) return '';
+            return (node.innerText || node.textContent || '').trim();
+        };
+        let name = pick('.peer-title') || pick('.user-title .peer-title') || pick('.user-title')
+            || pick('.dialog-title') || pick('.row-title') || '';
+        if (!name) {
+            const labelled = (el.getAttribute && el.getAttribute('aria-labelledby')) || '';
+            for (const tid of labelled.split(/\\s+/)) {
+                const tnode = tid && document.getElementById(tid);
+                const t = (tnode?.innerText || tnode?.textContent || '').trim();
+                if (t) { name = t; break; }
+            }
+        }
+        if (!name) {
+            const raw = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
+            if (raw) name = raw.slice(0, 120);
+        }
+        return name;
+    };
+    const adminChatUl = () => {
+        const left = document.querySelector('#column-left');
+        if (!left) return null;
+        const pick = (ul) => {
+            if (!ul || ul.classList.contains('promo-container')) return false;
+            const label = ul.getAttribute('aria-label') || '';
+            return label.includes('مدیر') || /Chats:\\s*مدیر/i.test(label);
+        };
+        for (const ul of left.querySelectorAll('ul.chatlist.virtual-chatlist, ul.chatlist[role="list"]')) {
+            if (pick(ul)) return ul;
+        }
+        const fallback = left.querySelector('ul[aria-label*="مدیر"]');
+        return pick(fallback) ? fallback : null;
+    };
+    const listScope = () => {
+        const ctx = adminContext();
+        const ul = adminChatUl();
+        const scopes = [];
+        if (ul) scopes.push(ul);
+        else {
+            const left = ctx.left || document.querySelector('#column-left');
+            if (left) scopes.push(left);
+        }
+        return {ctx, scopes};
+    };
+    const findScroller = (scope) => {
+        const anchor = scope.querySelector('a.chatlist-chat[href^="#-"], a.chatlist-chat[data-peer-id^="-"]');
+        let scroller = null;
+        let node = anchor || scope;
+        while (node && node !== document.documentElement) {
+            const s = getComputedStyle(node);
+            if (node.clientHeight > 0 && /auto|scroll|overlay/.test(s.overflowY)) {
+                if (node.scrollHeight > node.clientHeight + 1) { scroller = node; break; }
+                if (!scroller) scroller = node;
+            }
+            node = node.parentElement;
+        }
+        if (!scroller) {
+            scroller = scope.querySelector('ul.chatlist, .chatlist, .scrollable, ul[aria-label*="مدیر"]') || scope;
+        }
+        return scroller;
+    };
+    const collectRows = (opts) => {
+        const requireVisible = !(opts && opts.includeHidden);
+        const {ctx, scopes} = listScope();
+        const seen = new Set();
+        const out = [];
+        let top = 0;
+        for (const scope of scopes) {
+            if (!scope) continue;
+            const box = scope.getBoundingClientRect();
+            if (box && box.top) top = box.top;
+            const nodes = scope.querySelectorAll('a.chatlist-chat[data-peer-id], a.chatlist-chat[href^="#-"]');
+            for (const el of nodes) {
+                if (requireVisible && !vis(el)) continue;
+                const id = parseChannelId(el);
+                if (!id || !/^-\\d+$/.test(id)) continue;
+                if (seen.has(id)) continue;
+                let name = rowName(el);
+                if (!name) name = 'کانال ' + id;
+                seen.add(id);
+                out.push({id, name, eligible: true, pos: Math.round(el.getBoundingClientRect().top - top)});
+            }
+            if (out.length >= 1 && scope === scopes[0]) break;
+        }
+        out.sort((a, b) => a.pos - b.pos);
+        return {rows: out, selected: !!ctx.selected, panelId: ctx.tab?.getAttribute('aria-controls') || ''};
+    };
+    const op = (req && req.op) || 'rows';
+    const opts = (req && req.opts) || {};
+    if (op === 'diag') {
+        const {ctx} = listScope();
+        const ul = adminChatUl();
+        const promo = document.querySelector('#column-left ul.promo-container');
+        const all = ul ? ul.querySelectorAll('a.chatlist-chat') : [];
+        const neg = [...all].filter(el => parseChannelId(el));
+        return {
+            tabSelected: !!ctx.selected,
+            panelId: ctx.tab?.getAttribute('aria-controls') || null,
+            listAria: ul ? ul.getAttribute('aria-label') : null,
+            promoPresent: !!promo,
+            anchorsInPanel: all.length,
+            anchorsVisible: [...all].filter(vis).length,
+            anchorsNegative: neg.length,
+            sample: neg.slice(0, 4).map(el => ({
+                id: parseChannelId(el),
+                name: rowName(el).slice(0, 40),
+                href: (el.getAttribute('href') || '').slice(0, 24),
+            })),
+        };
+    }
+    if (op === 'scroll') {
+        const ul = adminChatUl();
+        if (!ul) return null;
+        const anchor = ul.querySelector('a.chatlist-chat[data-peer-id^="-"], a.chatlist-chat[href^="#-"]');
+        let scroller = null;
+        let node = anchor || ul;
+        while (node && node !== document.documentElement) {
+            const s = getComputedStyle(node);
+            if (node.clientHeight > 0 && /auto|scroll|overlay/.test(s.overflowY)) {
+                if (node.scrollHeight > node.clientHeight + 1) { scroller = node; break; }
+                if (!scroller) scroller = node;
+            }
+            node = node.parentElement;
+        }
+        if (!scroller) scroller = ul.parentElement || ul;
+        if (!scroller) return null;
+        const prev = scroller.scrollTop;
+        const maximum = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        let next = prev;
+        if (opts.mode === 'top') next = 0;
+        else if (opts.mode === 'advance') {
+            next = Math.min(maximum, prev + Math.max(1, scroller.clientHeight * (opts.stride || 0.55)));
+        }
+        if (next !== prev) scroller.scrollTo({top: next, behavior: 'instant'});
+        return {before: prev, after: scroller.scrollTop, max: maximum};
+    }
+    const packed = collectRows(opts);
+    return packed.rows;
+}"""
+SUBSCRIBER_PANEL_ROWS_JS = r"""() => {
+    const vis = (el) => {
+        const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+        return r.width > 4 && r.height > 4 && s.display !== 'none' && s.visibility !== 'hidden';
+    };
+    const roots = [...document.querySelectorAll('.sidebar-slider, .sidebar-content, .profile-content')].filter(vis);
+    const root = roots.find(r => r.querySelector('a.chatlist-chat[data-peer-id]')) || document.body;
+    const top = root.getBoundingClientRect ? root.getBoundingClientRect().top : 0;
+    const seen = new Set();
+    const out = [];
+    for (const el of root.querySelectorAll('a.chatlist-chat[data-peer-id]')) {
+        if (!vis(el)) continue;
+        const id = el.dataset.peerId;
+        if (!/^\\d+$/.test(id) || seen.has(id)) continue;
+        seen.add(id);
+        const name = el.querySelector('.peer-title')?.innerText?.trim() || '';
+        out.push({id, name, pos: Math.round(el.getBoundingClientRect().top - top)});
+    }
+    out.sort((a,b) => a.pos - b.pos);
+    return out;
+}"""
+SUBSCRIBER_PANEL_SCROLL_EVAL = r"""(options) => {
+    const vis = (el) => {
+        const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+        return r.width > 4 && r.height > 4 && s.display !== 'none';
+    };
+    const roots = [...document.querySelectorAll('.sidebar-slider, .sidebar-content, .profile-content')].filter(vis);
+    let scroller = roots.find(r => r.scrollHeight > r.clientHeight + 2) || roots[0];
+    if (!scroller) return null;
+    let e = scroller;
+    let fallback = null;
+    while (e && e !== document.documentElement) {
+        if (e.clientHeight > 0 && /auto|scroll|overlay/.test(getComputedStyle(e).overflowY)) {
+            if (!fallback) fallback = e;
+            if (e.scrollHeight > e.clientHeight + 1) { scroller = e; break; }
+        }
+        e = e.parentElement;
+    }
+    scroller = scroller || fallback;
+    if (!scroller || scroller.scrollHeight <= scroller.clientHeight + 1) return {before:0,after:0,max:0};
+    const opts = options || {};
+    const prev = scroller.scrollTop;
+    const maximum = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    let next = prev;
+    if (opts.mode === 'top') next = 0;
+    else if (opts.mode === 'advance') next = Math.min(maximum, prev + Math.max(1, scroller.clientHeight * (opts.stride || 0.55)));
+    if (next !== prev) scroller.scrollTo({top: next, behavior: 'instant'});
+    return {before: prev, after: scroller.scrollTop, max: maximum};
 }"""
 RESOLVE_SUBJECT_JS = r"""() => {
     const tryParse = (s) => { try { return JSON.parse(s); } catch { return null; } };
@@ -599,6 +864,7 @@ class Application:
         self.state = None
         self.login_ready = False
         self._phone_new_chat_ready = False
+        self._channel_subscribers_channel = None
         self.load()
 
     def log(self, message):
@@ -619,16 +885,20 @@ class Application:
             ids = [r.get("id") for r in people]
             imported=self.state.get("source")=="consent_csv"
             phone_list=self.state.get("source")=="phone_list"
+            channel_subscribers=self.state.get("source")=="channel_subscribers"
             walking=self.state.get("source")=="walk_personal"
-            if ((not people and not walking) or (not imported and not phone_list and not walking and len(people)>MAX_RECIPIENTS)
+            if ((not people and not walking and not channel_subscribers) or (not imported and not phone_list and not channel_subscribers and not walking and len(people)>MAX_RECIPIENTS)
                     or len(set(ids)) != len(ids)
                     or any(r.get("status") not in {"pending", "sending", "submitted", "unknown", "cancelled"} for r in people)):
                 raise RuntimeError("Invalid campaign record. No messages will be sent.")
-            if not phone_list:
-                if any(not isinstance(i, str) or not re.fullmatch(r"\d+", i) for i in ids):
+            if phone_list:
+                if any(not isinstance(i, str) or not re.fullmatch(r"\d{10,15}", i) for i in ids):
+                    raise RuntimeError("Invalid campaign record. No messages will be sent.")
+            elif channel_subscribers:
+                if ids and any(not isinstance(i, str) or not re.fullmatch(r"\d+", i) for i in ids):
                     raise RuntimeError("Invalid campaign record. No messages will be sent.")
             else:
-                if any(not isinstance(i, str) or not re.fullmatch(r"\d{10,15}", i) for i in ids):
+                if any(not isinstance(i, str) or not re.fullmatch(r"\d+", i) for i in ids):
                     raise RuntimeError("Invalid campaign record. No messages will be sent.")
             if imported:
                 for person in people:validate_consent(person)
@@ -886,6 +1156,172 @@ class Application:
         self.log(f"لیست شماره: {len(rows)} مخاطب بارگذاری شد.")
         self.log("پس از انتخاب گیرندگان و تأیید هشدار، ارسال خودکار انجام می‌شود.")
 
+    def discover_admin_channels(self):
+        with self.mutex:
+            self.preview = []
+            self.preview_token = None
+            self.preview_source = "admin_channels"
+
+        def action(page, network):
+            self.ensure_admin_tab(page, network)
+            chats = self._admin_chat_list(page)
+            chats.wait_for(state="visible", timeout=60000)
+            chats.locator('a.chatlist-chat[data-peer-id^="-"]').first.wait_for(
+                state="attached", timeout=45000
+            )
+            diag = self._admin_list_js(page, "diag")
+            self.log(
+                "تب مدیر · "
+                + str(diag.get("listAria") or diag.get("panelId"))
+                + f" · کانال‌ها: {diag.get('anchorsNegative', 0)}"
+                + (f" · تبلیغات بالای لیست: {'بله' if diag.get('promoPresent') else 'خیر'}" if diag else "")
+                + f" · نمونه: {diag.get('sample') or []}"
+            )
+            chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
+            observed = {}
+            stuck_since = None
+            load_grace = 18.0
+            empty_since = None
+            started = time.monotonic()
+            time_limit = 240.0
+            max_steps = 600
+            for step in range(max_steps):
+                self.check(page, network)
+                if time.monotonic() - started > time_limit:
+                    break
+                page.wait_for_timeout(350)
+                batch = chats.evaluate(ADMIN_LIST_ROWS_JS) or []
+                if not batch:
+                    batch = self._admin_list_js(page, "rows", {"includeHidden": True}) or []
+                if not batch:
+                    batch = self._collect_admin_channels_playwright(page)
+                if not batch:
+                    if empty_since is None:
+                        empty_since = time.monotonic()
+                        self.log("فهرست کانال‌ها در حال بارگذاری است…")
+                    if time.monotonic() - empty_since >= load_grace:
+                        if observed:
+                            break
+                        diag = self._admin_list_js(page, "diag")
+                        raise RuntimeError(
+                            "هیچ کانالی در تب مدیر پیدا نشد. "
+                            f"تب انتخاب‌شده={diag.get('tabSelected')}; "
+                            f"لیست={diag.get('listAria')}; "
+                            f"ردیف در ul مدیر={diag.get('anchorsInPanel')}; "
+                            f"شناسه منفی={diag.get('anchorsNegative')}; "
+                            f"نمونه={diag.get('sample')}"
+                        )
+                    page.wait_for_timeout(450)
+                    continue
+                empty_since = None
+                for row in batch:
+                    if row.get("eligible"):
+                        observed.setdefault(row["id"], row)
+                offset = chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "advance", "stride": 0.55})
+                moved = offset is not None and offset.get("after", 0) > offset.get("before", 0) + 0.5
+                if not moved:
+                    if stuck_since is None:
+                        stuck_since = time.monotonic()
+                    elif time.monotonic() - stuck_since >= load_grace:
+                        break
+                else:
+                    stuck_since = None
+                if step % 10 == 0:
+                    self.log(f"کانال‌های مدیر: {len(observed)} مورد جمع‌آوری شد.")
+            ordered = sorted(observed.values(), key=lambda r: r["pos"])
+            if not ordered:
+                diag = self._admin_list_js(page, "diag")
+                pw = self._collect_admin_channels_playwright(page)
+                if pw:
+                    ordered = sorted(pw, key=lambda r: r["pos"])
+                else:
+                    raise RuntimeError(
+                        "هیچ کانالی در تب مدیر پیدا نشد. "
+                        f"تب={diag.get('tabSelected')}; منفی={diag.get('anchorsNegative')}; "
+                        f"نمونه={diag.get('sample')}"
+                    )
+            subset = [
+                {"id": r["id"], "name": r["name"], "rank": i + 1}
+                for i, r in enumerate(ordered)
+            ]
+            with self.mutex:
+                self.preview = subset
+                self.preview_token = secrets.token_hex(16)
+                self.login_ready = True
+            self.log(f"تب مدیر: {len(subset)} کانال برای انتخاب آماده است.")
+
+        self.browser(action)
+
+    def prepare_channel_subscribers(self, payload):
+        with self.mutex:
+            if self.busy:
+                raise ValueError("عملیات دیگری در حال اجراست.")
+            if self.state and any(r["status"] in ("pending", "sending", "unknown") for r in self.state["recipients"]):
+                raise ValueError("ابتدا عملیات قبلی را کامل یا متوقف و تعیین تکلیف کنید.")
+            if payload.get("preview_token") != self.preview_token or not self.preview_token:
+                raise ValueError("ابتدا کانال‌های مدیر را دریافت کنید.")
+            if self.preview_source != "admin_channels":
+                raise ValueError("فهرست فعلی کانال مدیر نیست؛ دوباره دریافت کنید.")
+            channel_ids = payload.get("channel_ids")
+            if not isinstance(channel_ids, list) or not channel_ids or len(set(channel_ids)) != len(channel_ids):
+                raise ValueError("حداقل یک کانال انتخاب کنید.")
+            if len(channel_ids) > 50:
+                raise ValueError("در هر بار حداکثر ۵۰ کانال مجاز است.")
+            if payload.get("reviewed_recipients") is not True:
+                raise ValueError("پیام و کانال‌ها را قبل از شروع بررسی کنید.")
+            by_id = {r["id"]: r for r in self.preview}
+            channels = []
+            for cid in channel_ids:
+                if not isinstance(cid, str) or cid not in by_id:
+                    raise ValueError("کانال انتخاب‌شده در فهرست فعلی نیست.")
+                channels.append({"id": cid, "name": by_id[cid]["name"]})
+            text, info, raw, extension, media_hash = self._store_media(payload)
+            content_hash = fingerprint(text, media_hash)
+            cid = datetime.now().strftime("%Y%m%d_%H%M%S_") + secrets.token_hex(4)
+            media_path = None
+            media_type = "text"
+            media_name = None
+            if info:
+                media_folder = self.data_dir / ("media_" + cid)
+                media_folder.mkdir()
+                media_path = media_folder / info["name"]
+                copy_media(info, media_path)
+                media_type = info["kind"]
+                media_name = info["name"]
+            elif raw is not None:
+                media_path = self.data_dir / ("media_" + cid + extension)
+                media_path.write_bytes(raw)
+                media_type = "image"
+                media_name = media_path.name
+            self.state = {
+                "id": cid,
+                "fingerprint": content_hash,
+                "message": text,
+                "media_type": media_type,
+                "media_path": str(media_path) if media_path else None,
+                "media_hash": media_hash,
+                "media_name": media_name,
+                "source": "channel_subscribers",
+                "channel_targets": channels,
+                "review_required": False,
+                "manual_repeat": False,
+                "image_path": str(media_path) if media_type == "image" else None,
+                "image": media_type == "image",
+                "created_at": now(),
+                "paused": False,
+                "pause_reason": None,
+                "recipients": [],
+            }
+            self.save()
+            self.preview = []
+            self.preview_token = None
+            self.preview_source = "personal"
+        names = "، ".join(c["name"] for c in channels[:5])
+        if len(channels) > 5:
+            names += f" … (+{len(channels) - 5})"
+        self.log(f"ارسال به همه مشترکین {len(channels)} کانال آغاز شد: {names}")
+        self.begin("ارسال به مشترکین کانال", self.send_channel_subscribers)
+
     def preview_ids(self,token):
         with self.mutex:
             if not token or token!=self.preview_token:raise ValueError("پیش‌نمایش تغییر کرده است.")
@@ -1137,6 +1573,354 @@ class Application:
             chats.locator(ROWS).first.wait_for(state="attached", timeout=15000)
         self.check(page, network)
         return chats
+
+    def _scroll_filter_tab_into_view(self, page, filter_id):
+        page.evaluate(
+            """(fid) => {
+                const tab = document.querySelector(`[role="tab"][data-filter-id="${fid}"]`);
+                if (!tab) return false;
+                tab.scrollIntoView({inline: 'center', block: 'nearest', behavior: 'instant'});
+                const row = tab.closest('.menu-horizontal-div, .scrollable, .tabs-container') || tab.parentElement;
+                if (row && row.scrollWidth > row.clientWidth + 4) {
+                    const left = tab.offsetLeft - row.clientWidth / 2;
+                    row.scrollTo({left: Math.max(0, left), behavior: 'instant'});
+                }
+                return true;
+            }""",
+            filter_id,
+        )
+        page.wait_for_timeout(200)
+
+    def _admin_chat_list(self, page):
+        chats = page.locator(ADMIN_CHAT_LIST)
+        if chats.count() == 0:
+            raise RuntimeError(
+                "فهرست «Chats: مدیر» در ایتا دیده نشد. تب مدیر را دستی بزنید و دوباره امتحان کنید."
+            )
+        return chats.first
+
+    def _admin_list_js(self, page, op, opts=None):
+        return page.evaluate(ADMIN_LIST_EVAL, {"op": op, "opts": opts or {}})
+
+    def _collect_admin_channels_playwright(self, page):
+        """DOM fallback when in-page admin list script returns nothing."""
+        try:
+            root = self._admin_chat_list(page)
+            rows = root.locator('a.chatlist-chat[data-peer-id^="-"], a.chatlist-chat[href^="#-"]')
+        except Exception:
+            rows = page.locator(ADMIN_CHANNEL_ROW)
+        n = rows.count()
+        out = {}
+        for i in range(n):
+            el = rows.nth(i)
+            try:
+                pid = el.get_attribute("data-peer-id") or ""
+                if not pid or not re.fullmatch(r"-\d+", pid):
+                    href = el.get_attribute("href") or ""
+                    m = re.fullmatch(r"#(-\d+)", href)
+                    pid = m.group(1) if m else ""
+                if not pid:
+                    continue
+                name = ""
+                title = el.locator(".peer-title").first
+                if title.count():
+                    name = (title.inner_text(timeout=500) or "").strip()
+                if not name:
+                    name = f"کانال {pid}"
+                out[pid] = {"id": pid, "name": name, "eligible": True, "pos": i}
+            except Exception:
+                continue
+        return list(out.values())
+
+    def _wait_admin_channel_rows(self, page, network, timeout_s=60):
+        try:
+            page.wait_for_function(
+                """() => {
+                    const tab = document.querySelector('[data-filter-id="15"][role="tab"], .menu-horizontal-div-item[data-filter-id="15"]');
+                    if (!tab || tab.getAttribute('aria-selected') !== 'true') return false;
+                    const left = document.querySelector('#column-left');
+                    if (!left) return false;
+                    const pick = (ul) => {
+                        if (!ul || ul.classList.contains('promo-container')) return false;
+                        const label = ul.getAttribute('aria-label') || '';
+                        return label.includes('مدیر');
+                    };
+                    let list = null;
+                    for (const ul of left.querySelectorAll('ul.chatlist.virtual-chatlist, ul.chatlist[role="list"]')) {
+                        if (pick(ul)) { list = ul; break; }
+                    }
+                    if (!list) list = pick(left.querySelector('ul[aria-label*="مدیر"]')) ? left.querySelector('ul[aria-label*="مدیر"]') : null;
+                    if (!list) return false;
+                    for (const el of list.querySelectorAll('a.chatlist-chat')) {
+                        let id = el.getAttribute('data-peer-id') || '';
+                        if (!/^-\\d+$/.test(id)) {
+                            const h = el.getAttribute('href') || '';
+                            const m = h.match(/^#(-\\d+)$/);
+                            id = m ? m[1] : '';
+                        }
+                        if (/^-\\d+$/.test(id)) return true;
+                    }
+                    return false;
+                }""",
+                timeout=int(timeout_s * 1000),
+            )
+            return
+        except Exception:
+            pass
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            self.check(page, network)
+            diag = self._admin_list_js(page, "diag")
+            if diag.get("tabSelected") and (diag.get("anchorsNegative") or 0) > 0:
+                rows = self._admin_list_js(page, "rows") or []
+                if not rows:
+                    rows = self._admin_list_js(page, "rows", {"includeHidden": True}) or []
+                if not rows:
+                    rows = self._collect_admin_channels_playwright(page)
+                if rows:
+                    return
+            page.wait_for_timeout(450)
+        diag = self._admin_list_js(page, "diag")
+        pw = self._collect_admin_channels_playwright(page)
+        if pw:
+            return
+        raise RuntimeError(
+            "فهرست کانال در تب مدیر پس از انتظار خالی ماند. "
+            f"تشخیص: تب={diag.get('tabSelected')}, پنل={diag.get('panelId')}, "
+            f"ردیف={diag.get('anchorsInPanel')}, منفی={diag.get('anchorsNegative')}, "
+            f"نمونه={diag.get('sample')}"
+        )
+
+    def ensure_admin_tab(self, page, network, *, wait_list=True):
+        self.log("در انتظار تب «مدیر» در ایتا…")
+        deadline = time.monotonic() + 120
+        tab = None
+        while time.monotonic() < deadline:
+            self.check(page, network)
+            self._scroll_filter_tab_into_view(page, ADMIN_FILTER_ID)
+            tab = page.locator(ADMIN_TAB + ":visible")
+            if tab.count() == 1:
+                break
+            if tab.count() > 1:
+                raise RuntimeError("تب مدیر یکتا نیست.")
+            page.wait_for_timeout(300)
+        else:
+            raise RuntimeError("تب «مدیر» پیدا نشد. افقی اسکرول کنید یا ساختار ایتا را بررسی کنید.")
+        if tab.get_attribute("aria-selected") != "true":
+            tab.click(timeout=20000)
+            page.wait_for_timeout(350)
+            if tab.get_attribute("aria-selected") != "true":
+                page.evaluate(
+                    """(fid) => {
+                        const t = document.querySelector(`[data-filter-id="${fid}"][role="tab"]`)
+                            || document.querySelector(`.menu-horizontal-div-item[data-filter-id="${fid}"]`);
+                        if (t) t.click();
+                    }""",
+                    ADMIN_FILTER_ID,
+                )
+        page.wait_for_timeout(600)
+        page.wait_for_function(
+            """sel => [...document.querySelectorAll(sel)].some(el => el.getAttribute('aria-selected') === 'true' && el.getBoundingClientRect().width > 0)""",
+            arg=ADMIN_TAB,
+            timeout=15000,
+        )
+        panel_id = tab.get_attribute("aria-controls") or ""
+        if panel_id:
+            try:
+                page.locator(f"#{panel_id}").first.wait_for(state="attached", timeout=10000)
+            except Exception:
+                pass
+        page.wait_for_timeout(400)
+        self.verify_bound_identity(page)
+        if wait_list:
+            self._wait_admin_channel_rows(page, network, timeout_s=60)
+            try:
+                self._admin_chat_list(page).wait_for(state="visible", timeout=15000)
+            except Exception:
+                pass
+        self.check(page, network)
+        return self._admin_chat_list(page)
+
+    def _open_channel_subscribers_panel(self, page, network, channel_peer_id):
+        channel_peer_id = str(channel_peer_id)
+        self.ensure_admin_tab(page, network)
+        chats = self._admin_chat_list(page)
+        row = chats.locator(
+            f'a.chatlist-chat[data-peer-id="{channel_peer_id}"], '
+            f'a.chatlist-chat[href="#{channel_peer_id}"]'
+        )
+        if row.count() == 0:
+            raise RuntimeError(f"کانال {channel_peer_id} در فهرست مدیر دیده نشد.")
+        row.first.scroll_into_view_if_needed(timeout=4000)
+        row.first.click(timeout=6000)
+        page.wait_for_timeout(500)
+        info = page.locator(".chat-info").first
+        info.wait_for(state="visible", timeout=12000)
+        info.click(timeout=5000)
+        page.wait_for_timeout(450)
+        edit = page.locator('button.btn-icon[aria-label="ویرایش"]')
+        if edit.count() == 0:
+            edit = page.locator('button.btn-icon [data-icon="edit"]').locator("xpath=ancestor::button[1]")
+        edit.first.wait_for(state="visible", timeout=10000)
+        edit = edit.first
+        edit.click(timeout=5000, force=True)
+        page.wait_for_timeout(400)
+        clicked = self._click_by_text(page, r"مشترکین")
+        if not clicked:
+            subs = page.locator('.row-clickable:has(.row-title:has-text("مشترکین"))')
+            if subs.count() == 0:
+                raise RuntimeError("گزینه «مشترکین» در ویرایش کانال پیدا نشد.")
+            subs.first.click(timeout=5000)
+        page.wait_for_timeout(500)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            self.check(page, network)
+            batch = page.evaluate(SUBSCRIBER_PANEL_ROWS_JS)
+            if batch:
+                return
+            page.wait_for_timeout(200)
+        raise RuntimeError("فهرست مشترکین پس از باز کردن کانال ظاهر نشد.")
+
+    def _scroll_subscriber_panel(self, page, options):
+        return page.evaluate(SUBSCRIBER_PANEL_SCROLL_EVAL, options)
+
+    def _collect_channel_subscribers(self, page, network, channel_peer_id, channel_name):
+        self._open_channel_subscribers_panel(page, network, channel_peer_id)
+        observed = {}
+        stuck_since = None
+        load_grace = 12.0
+        for step in range(800):
+            self.check(page, network)
+            batch = page.evaluate(SUBSCRIBER_PANEL_ROWS_JS)
+            for row in batch or []:
+                if row.get("id") and row.get("name"):
+                    observed.setdefault(row["id"], row)
+            moved = self._scroll_subscriber_panel(page, {"mode": "advance", "stride": 0.55})
+            advanced = moved and moved.get("after", 0) > moved.get("before", 0) + 0.5
+            if not advanced:
+                if stuck_since is None:
+                    stuck_since = time.monotonic()
+                elif time.monotonic() - stuck_since >= load_grace:
+                    break
+            else:
+                stuck_since = None
+            if step % 8 == 0:
+                self.log(f"«{channel_name}»: {len(observed)} مشترک…")
+            page.wait_for_timeout(280)
+        self._scroll_subscriber_panel(page, {"mode": "top"})
+        return [{"id": k, "name": v["name"]} for k, v in sorted(observed.items(), key=lambda x: x[1].get("pos", 0))]
+
+    def _iter_channel_subscribers(self, page, network, channel_id, channel_name):
+        self._open_channel_subscribers_panel(page, network, channel_id)
+        seen = set()
+        stuck_since = None
+        load_grace = 12.0
+        for step in range(1200):
+            self.check(page, network)
+            batch = page.evaluate(SUBSCRIBER_PANEL_ROWS_JS) or []
+            for row in batch:
+                uid = row.get("id")
+                if not uid or uid in seen or not row.get("name"):
+                    continue
+                seen.add(uid)
+                yield {"id": uid, "name": row["name"], "channel_id": channel_id, "channel_name": channel_name}
+            moved = self._scroll_subscriber_panel(page, {"mode": "advance", "stride": 0.55})
+            advanced = moved and moved.get("after", 0) > moved.get("before", 0) + 0.5
+            if not advanced:
+                if stuck_since is None:
+                    stuck_since = time.monotonic()
+                elif time.monotonic() - stuck_since >= load_grace:
+                    break
+            else:
+                stuck_since = None
+            if step % 12 == 0 and seen:
+                self.log(f"«{channel_name}»: {len(seen)} مشترک در حال پردازش…")
+            page.wait_for_timeout(260)
+
+    def _channel_recipient_row(self, person, status, error=None):
+        return {
+            "id": person["id"],
+            "name": person.get("name") or person["id"],
+            "channel_id": person.get("channel_id"),
+            "channel_name": person.get("channel_name"),
+            "status": status,
+            "error": (error or None),
+            "submitted_at": now() if status == "submitted" else None,
+        }
+
+    def _remember_channel_recipient(self, person, status, error=None):
+        with self.mutex:
+            people = self.state.setdefault("recipients", [])
+            row = self._channel_recipient_row(person, status, error)
+            for i, existing in enumerate(people):
+                if existing.get("id") == row["id"]:
+                    people[i] = {**existing, **row}
+                    break
+            else:
+                people.append(row)
+            self.save()
+
+    def _subscriber_skip_before_send(self, person):
+        if self.is_peer_blocked(person["id"]):
+            return "در لیست مسدودی برنامه"
+        return None
+
+    def _subscriber_skip_after_pv_open(self, page, network, person):
+        self.check(page, network)
+        token = self.effective_opt_out_token()
+        last = self.last_visible_chat_message(page)
+        if self.message_is_opt_out_token(last, token):
+            self.block_peer(person["id"], person.get("name"), reason="opt_out", note=(last or "")[:80])
+            return f"آخرین پیام شاخص لغو ({token})"
+        return None
+
+    def _channel_after_pv(self, page):
+        try:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(180)
+        except Exception:
+            pass
+
+    def _dismiss_context_menu(self, page):
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+        page.wait_for_timeout(80)
+
+    def _open_channel_member_pv(self, page, network, person):
+        channel_id = str(person.get("channel_id") or "")
+        user_id = str(person["id"])
+        if not channel_id:
+            raise RuntimeError("شناسه کانال برای این مشترک ذخیره نشده است.")
+        if self._channel_subscribers_channel != channel_id:
+            self._open_channel_subscribers_panel(page, network, channel_id)
+            self._channel_subscribers_channel = channel_id
+        row = page.locator(f'a.chatlist-chat[data-peer-id="{user_id}"]')
+        deadline = time.monotonic() + 18
+        while time.monotonic() < deadline:
+            self.check(page, network)
+            if row.count() >= 1 and row.first.is_visible():
+                break
+            self._scroll_subscriber_panel(page, {"mode": "advance", "stride": 0.45})
+            page.wait_for_timeout(250)
+        if row.count() == 0:
+            self._scroll_subscriber_panel(page, {"mode": "top"})
+            raise RuntimeError(f"مشترک {person.get('name')} (شناسه {user_id}) در فهرست کانال دیده نشد.")
+        row.first.scroll_into_view_if_needed(timeout=4000)
+        row.first.click(button="right", timeout=5000)
+        page.wait_for_timeout(200)
+        send_item = page.locator('.btn-menu.contextmenu:visible .btn-menu-item').filter(
+            has_text=re.compile(r"ارسال\s*پیام")
+        )
+        if send_item.count() == 0:
+            self._dismiss_context_menu(page)
+            raise RuntimeError("منوی راست‌کلیک «ارسال پیام» را نشان نداد.")
+        send_item.first.click(timeout=4000)
+        page.wait_for_timeout(500)
+        editor = self._wait_chat_editor_for_peer(page, network, user_id, timeout_s=14)
+        if not editor:
+            raise RuntimeError(f"پس از «ارسال پیام» کادر چت برای {user_id} باز نشد.")
 
     def discover(self, first=1, last=16):
         if not (isinstance(first, int) and isinstance(last, int) and
@@ -1664,6 +2448,91 @@ class Application:
         except Exception as exc:
             self.pause(exc)
 
+    def send_channel_subscribers(self):
+        send_key = self.send_key
+        if send_key not in ("Enter", "Control+Enter"):
+            raise ValueError("کلید ارسال نامعتبر است.")
+        self.log("کلید ارسال این حساب: " + send_key)
+
+        def action(page, network):
+            self.ensure_admin_tab(page, network)
+            self._channel_subscribers_channel = None
+            done_ids = {
+                r["id"]
+                for r in (self.state or {}).get("recipients", [])
+                if r.get("status") == "submitted"
+            }
+            processed = 0
+            sent = 0
+            skipped = 0
+            channels = list((self.state or {}).get("channel_targets") or [])
+            if not channels:
+                raise RuntimeError("کانالی برای ارسال انتخاب نشده است.")
+            global_seen = set(done_ids)
+
+            for ch in channels:
+                self.check(page, network)
+                self.log(f"شروع مشترکین کانال «{ch['name']}»…")
+                self._channel_subscribers_channel = None
+                for person in self._iter_channel_subscribers(page, network, ch["id"], ch["name"]):
+                    self.check(page, network)
+                    uid = person["id"]
+                    if uid in global_seen:
+                        continue
+                    global_seen.add(uid)
+                    processed += 1
+                    if processed > MAX_RECIPIENTS:
+                        raise RuntimeError(
+                            f"بیش از {MAX_RECIPIENTS} مشترک در یک عملیات پردازش شد؛ عملیات متوقف شد."
+                        )
+                    pre = self._subscriber_skip_before_send(person)
+                    if pre:
+                        skipped += 1
+                        self._remember_channel_recipient(person, "cancelled", pre)
+                        self.log(f"{person['name']}: رد شد ({pre})")
+                        continue
+                    start = time.perf_counter()
+                    try:
+                        self._open_channel_member_pv(page, network, person)
+                        post = self._subscriber_skip_after_pv_open(page, network, person)
+                        if post:
+                            skipped += 1
+                            self._remember_channel_recipient(person, "cancelled", post)
+                            self.log(f"{person['name']}: رد شد ({post})")
+                            self._channel_after_pv(page)
+                            continue
+                        chat = page.locator(f'a.chatlist-chat[data-peer-id="{uid}"]')
+                        person["status"] = "pending"
+                        self.deliver_open_chat(page, network, person, send_key, chat, chats=None)
+                        sent += 1
+                        self._remember_channel_recipient(person, "submitted")
+                        self.log(
+                            f"{person['name']}: ثبت ارسال، {time.perf_counter() - start:.2f} ثانیه"
+                        )
+                        self._channel_after_pv(page)
+                    except Exception as exc:
+                        if self._is_fatal_send_error(exc):
+                            raise
+                        skipped += 1
+                        self._remember_channel_recipient(person, "cancelled", str(exc)[:200])
+                        self.log(f"{person['name']}: رد شد ({str(exc)[:120]})")
+                        self._channel_after_pv(page)
+                        continue
+                self.log(f"پایان کانال «{ch['name']}».")
+
+            with self.mutex:
+                self.state["paused"] = False
+                self.state["pause_reason"] = None
+                self.save()
+            self.log(
+                f"ارسال کانال تمام شد: {sent} ارسال، {skipped} رد/ردشده، {processed} مشترک بررسی‌شده."
+            )
+
+        try:
+            self.browser(action)
+        except Exception as exc:
+            self.pause(exc)
+
     def send_walk(self):
         send_key = self.send_key
         if send_key not in ("Enter", "Control+Enter"):
@@ -1831,6 +2700,17 @@ class Application:
         )
 
     def ensure_chat_editor(self, page, network, person, chat, chats=None):
+        if (self.state or {}).get("source") == "channel_subscribers":
+            pid = str(person["id"])
+            selector = f'div.input-message-input[role="textbox"][data-peer-id="{pid}"]:not(.input-field-input-fake)'
+            editor = page.locator(selector)
+            try:
+                editor.wait_for(state="visible", timeout=10000)
+                if editor.count() == 1:
+                    return editor
+            except Exception as exc:
+                raise RuntimeError(f"کادر پیام برای مشترک {pid} دیده نشد: {exc}") from exc
+            raise RuntimeError("کادر پیام مشترک کانال یکتا نیست.")
         if (self.state or {}).get("source") == "phone_list":
             pid = str(person.get("peer_id") or person["id"])
             person = dict(person, id=pid)
@@ -2492,6 +3372,8 @@ class Application:
             return not actual
         if actual == desired:
             return True
+        if "\n" in desired and "\n" not in actual:
+            return False
         collapse = lambda s: re.sub(r"\s+", " ", s).strip()
         if collapse(actual) == collapse(desired):
             return True
@@ -2535,7 +3417,19 @@ class Application:
                     el.innerHTML = '';
                     try {
                         document.execCommand('selectAll', false, null);
-                        document.execCommand('insertText', false, value);
+                    } catch (e) {}
+                    const parts = String(value).split('\\n');
+                    try {
+                        for (let i = 0; i < parts.length; i++) {
+                            if (i > 0) {
+                                if (!document.execCommand('insertLineBreak')) {
+                                    document.execCommand('insertHTML', false, '<br>');
+                                }
+                            }
+                            if (parts[i]) {
+                                document.execCommand('insertText', false, parts[i]);
+                            }
+                        }
                     } catch (e) {
                         el.textContent = value;
                     }
@@ -2905,8 +3799,18 @@ class Application:
                 if (!el) return {ok: false};
                 el.focus();
                 el.innerHTML = '';
-                try { document.execCommand('selectAll', false, null); document.execCommand('insertText', false, value); }
-                catch (e) { el.textContent = value; }
+                try { document.execCommand('selectAll', false, null); } catch (e) {}
+                const parts = String(value).split('\\n');
+                try {
+                    for (let i = 0; i < parts.length; i++) {
+                        if (i > 0) {
+                            if (!document.execCommand('insertLineBreak')) {
+                                document.execCommand('insertHTML', false, '<br>');
+                            }
+                        }
+                        if (parts[i]) document.execCommand('insertText', false, parts[i]);
+                    }
+                } catch (e) { el.textContent = value; }
                 el.dispatchEvent(new InputEvent('input', {bubbles: true, data: value, inputType: 'insertText'}));
                 el.dispatchEvent(new Event('change', {bubbles: true}));
                 return {ok: true, text: (el.innerText || '').slice(0, 80)};
@@ -3029,6 +3933,12 @@ class Application:
                 self._ensure_phone_list_add_screen(page, network)
             except Exception:
                 pass
+        elif (self.state or {}).get("source") == "channel_subscribers":
+            try:
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(150)
+            except Exception:
+                pass
         else:
             try:
                 self.ensure_personal_tab(page, network, wait_list=False)
@@ -3138,12 +4048,17 @@ class Application:
             if any(r["status"] in ("sending", "unknown") for r in self.state["recipients"]):
                 raise ValueError("ابتدا نتیجه ارسال نامشخص را در گفت‌وگوی همان مخاطب بررسی و ثبت کنید.")
             walking = self.state.get("source") == "walk_personal"
-            if not walking and not any(r["status"] == "pending" for r in self.state["recipients"]):
+            channel_subscribers = self.state.get("source") == "channel_subscribers"
+            if not walking and not channel_subscribers and not any(r["status"] == "pending" for r in self.state["recipients"]):
                 raise ValueError("گیرنده در انتظار باقی نمانده است.")
             self.state["paused"] = False
             self.state["pause_reason"] = None
             self.save()
-        self.begin("در حال ادامه", self.send_walk if self.state.get("source") == "walk_personal" else self.send)
+        src = self.state.get("source")
+        cont = self.send_walk if src == "walk_personal" else (
+            self.send_channel_subscribers if src == "channel_subscribers" else self.send
+        )
+        self.begin("در حال ادامه", cont)
 
     def resolve(self, payload):
         with self.mutex:
