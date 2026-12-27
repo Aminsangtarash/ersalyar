@@ -1822,14 +1822,16 @@ class Application:
 
     def _resolve_composer_editor(self, page, person):
         pid = self.chat_peer_id(person)
-        primary = page.locator(
-            f'div.input-message-input[role="textbox"][data-peer-id="{pid}"]:not(.input-field-input-fake)'
+        scoped = (
+            f'#column-center .chat-input div.input-message-input[role="textbox"][data-peer-id="{pid}"]:not(.input-field-input-fake), '
+            f'.middle-column-footer div.input-message-input[role="textbox"][data-peer-id="{pid}"]:not(.input-field-input-fake)'
         )
+        primary = page.locator(scoped)
         if primary.count() >= 1:
             primary.first.wait_for(state="visible", timeout=8000)
             return primary.first
         generic = page.locator(
-            ".chat-input .input-message-input[role='textbox']:not(.input-field-input-fake), "
+            "#column-center .chat-input .input-message-input[role='textbox']:not(.input-field-input-fake), "
             ".middle-column-footer .input-message-input[role='textbox']:not(.input-field-input-fake)"
         )
         if generic.count() >= 1:
@@ -1915,9 +1917,8 @@ class Application:
             editor = self._resolve_composer_editor(page, person)
             self.write_editor(page, editor, self.state["message"], network)
             self.check(page, network)
-            key = "Enter" if phone_list else send_key
-            how = self.submit_composer_text(page, editor, key, network, phone_list=phone_list)
-            self.log("ارسال متن: کلید " + key)
+            how = self.submit_composer_text(page, editor, send_key, network, phone_list=phone_list)
+            self.log("ارسال متن: کلید " + send_key)
         with self.mutex:
             person["status"] = "submitted"
             person["submitted_at"] = now()
@@ -2547,11 +2548,15 @@ class Application:
                     let el = null;
                     if (pid) {
                         el = document.querySelector(
+                            '#column-center .chat-input div.input-message-input[role="textbox"][data-peer-id="' + pid + '"]:not(.input-field-input-fake)'
+                        ) || document.querySelector(
                             'div.input-message-input[role="textbox"][data-peer-id="' + pid + '"]:not(.input-field-input-fake)'
                         );
                     }
                     if (!el) {
                         el = document.querySelector(
+                            '#column-center .chat-input .input-message-input[role="textbox"]:not(.input-field-input-fake)'
+                        ) || document.querySelector(
                             '.chat-input .input-message-input[role="textbox"]:not(.input-field-input-fake)'
                         );
                     }
@@ -2589,10 +2594,57 @@ class Application:
         raise RuntimeError("آماده‌سازی کادر پیام ناموفق بود؛ بدون ارسال متوقف شد: " + last_error[:250])
 
     def click_composer_send(self, page, editor, send_key):
-        editor.click(timeout=2500)
+        """Send with the account key (Enter / Ctrl+Enter) on the open chat composer only."""
+        self.dismiss_eitaa_search(page)
+        pid = ""
+        try:
+            pid = str(editor.get_attribute("data-peer-id") or "")
+        except Exception:
+            pass
+        box = page.evaluate(
+            """(pid) => {
+                const vis = (el) => {
+                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                    return r.width > 12 && r.height > 12 && s.display !== 'none' && s.visibility !== 'hidden'
+                        && Number(s.opacity) !== 0;
+                };
+                for (const el of document.querySelectorAll(
+                    'input.input-search-input, .input-search-input, .sidebar-search input'
+                )) {
+                    try { el.blur(); } catch (e) {}
+                }
+                const selectors = [];
+                if (pid) {
+                    selectors.push(
+                        '#column-center .chat-input div.input-message-input[role="textbox"][data-peer-id="'
+                        + pid + '"]:not(.input-field-input-fake)'
+                    );
+                    selectors.push(
+                        '.middle-column-footer div.input-message-input[role="textbox"][data-peer-id="'
+                        + pid + '"]:not(.input-field-input-fake)'
+                    );
+                }
+                selectors.push(
+                    '#column-center .chat-input div.input-message-input[role="textbox"]:not(.input-field-input-fake)'
+                );
+                for (const sel of selectors) {
+                    const el = [...document.querySelectorAll(sel)].find(vis);
+                    if (!el) continue;
+                    el.focus();
+                    const r = el.getBoundingClientRect();
+                    return {x: r.x + Math.min(48, r.width / 2), y: r.y + r.height / 2};
+                }
+                return null;
+            }""",
+            pid,
+        )
+        if box:
+            page.mouse.click(box["x"], box["y"])
+        else:
+            editor.click(timeout=2500)
         page.wait_for_timeout(50)
         key = send_key if send_key == "Control+Enter" else "Enter"
-        editor.press(key)
+        page.keyboard.press(key)
         return "key"
 
     def wait_submit(self, page, editor, network, timeout=6, before=None, *, phone_list=False):
