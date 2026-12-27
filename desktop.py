@@ -171,13 +171,15 @@ class Window(QMainWindow):
         self.store.set_license_meta(
             self.active_account_id,
             license_id=license_id,
-            license_status="active",
+            license_status="allowed",
             bound_eitaa_subject=subject,
         )
         self.store.clear_pending_license_token(self.active_account_id)
         self.license.clear_pending_token()
         self.license.account_states[str(self.active_account_id)] = "allowed"
+        self.rebuild_engine()
         self.run_license_validate()
+        self.fail("")
 
     def _license_token_provider(self):
         stored = self.store.get_pending_license_token(self.active_account_id)
@@ -588,6 +590,8 @@ class Window(QMainWindow):
                 allow_pending_bind=True,
             )
         )
+        self.rebuild_engine()
+        self.run_license_validate()
     def inspect_account(self):
         self.perform(lambda:self.engine.begin("مشاهده حساب",self.engine.inspect_account))
     def range_changed(self):

@@ -136,9 +136,13 @@ function resolve_bind_license_id(PDO $pdo, array $cfg, array $body, string $inst
     $stmt = $pdo->prepare('SELECT install_id, status FROM licenses WHERE id = ?');
     $stmt->execute([$licenseId]);
     $lic = $stmt->fetch(PDO::FETCH_ASSOC);
-    if (!$lic || $lic['install_id'] !== $installId || $lic['status'] !== 'pending_bind') {
+    if (!$lic || $lic['install_id'] !== $installId) {
         api_error('اتصال لایسنس با این دستگاه ممکن نیست؛ کلید را دوباره فعال کنید.');
     }
+    if ($lic['status'] === 'pending_bind' || $lic['status'] === 'active') {
+        return $licenseId;
+    }
+    api_error('اتصال لایسنس با این دستگاه ممکن نیست؛ کلید را دوباره فعال کنید.');
     return $licenseId;
 }
 

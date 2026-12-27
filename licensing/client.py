@@ -57,22 +57,41 @@ class LicenseClient:
         return ENFORCE
 
     def install_id(self) -> str:
+        """Stable per-machine id; never rotate if install.json already exists."""
         APP.mkdir(parents=True, exist_ok=True)
+        legacy_plain: str | None = None
         if self.install_path.exists():
             try:
                 raw = read_json(self.install_path)
                 blob = raw.get("install_id_protected")
                 if isinstance(blob, str) and blob.strip():
-                    return decode_protected(blob.strip()).decode("utf-8")
+                    try:
+                        return decode_protected(blob.strip()).decode("utf-8")
+                    except Exception:
+                        pass
                 legacy = raw.get("install_id")
                 if isinstance(legacy, str) and legacy.strip():
-                    return legacy.strip()
+                    legacy_plain = legacy.strip()
             except Exception:
                 pass
+        if legacy_plain:
+            atomic_json(
+                self.install_path,
+                {
+                    "version": 1,
+                    "install_id": legacy_plain,
+                    "install_id_protected": encode_protected(legacy_plain.encode("utf-8")),
+                },
+            )
+            return legacy_plain
         value = str(uuid.uuid4())
         atomic_json(
             self.install_path,
-            {"version": 1, "install_id_protected": encode_protected(value.encode("utf-8"))},
+            {
+                "version": 1,
+                "install_id": value,
+                "install_id_protected": encode_protected(value.encode("utf-8")),
+            },
         )
         return value
 

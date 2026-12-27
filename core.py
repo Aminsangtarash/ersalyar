@@ -65,6 +65,12 @@ ADMIN_CHANNEL_ROW = (
     'ul.chatlist[aria-label*="مدیر"] a.chatlist-chat[href^="#-"]'
 )
 CHANNEL_EDIT_SCROLL = ".scrollable.scrollable-y:visible"
+SUBSCRIBER_CHAT_LIST = (
+    "#column-right .selector-list-section-container ul.chatlist, "
+    "#column-right ul.chatlist[aria-label*='گفتگو'], "
+    ".selector-list-section-container ul.chatlist"
+)
+SUBSCRIBER_CHAT_ROW = f"{SUBSCRIBER_CHAT_LIST} a.chatlist-chat[data-peer-id]"
 CHAT_LIST = 'ul[aria-label="Chats: شخصی"]:visible'
 ADMIN_CHAT_LIST = (
     'ul.chatlist.virtual-chatlist[aria-label*="Chats: مدیر"]:visible, '
@@ -316,37 +322,190 @@ ADMIN_LIST_EVAL = r"""(req) => {
     const packed = collectRows(opts);
     return packed.rows;
 }"""
-SUBSCRIBER_PANEL_ROWS_JS = r"""() => {
+SUBSCRIBER_PANEL_SCOPE_JS = r"""
+    const userPeer = (id) => /^[1-9]\d*$/.test(id || '');
+    const subscriberMemberLists = () => {
+        const left = document.querySelector('#column-left');
+        const out = [];
+        const seen = new Set();
+        const add = (ul) => {
+            if (!ul || seen.has(ul)) return;
+            if (left && left.contains(ul)) return;
+            const ok = [...ul.querySelectorAll('a.chatlist-chat[data-peer-id]')]
+                .some(n => userPeer(n.getAttribute('data-peer-id')));
+            if (!ok) return;
+            seen.add(ul);
+            out.push(ul);
+        };
+        for (const ul of document.querySelectorAll('.selector-list-section-container ul.chatlist')) add(ul);
+        for (const ul of document.querySelectorAll('ul.chatlist[aria-label*="گفتگو"]')) add(ul);
+        return out;
+    };
+    const subscriberScope = () => {
+        const left = document.querySelector('#column-left');
+        const scopes = [];
+        const seen = new Set();
+        const push = (el) => {
+            if (!el || seen.has(el)) return;
+            if (left && left.contains(el)) return;
+            seen.add(el);
+            scopes.push(el);
+        };
+        for (const ul of subscriberMemberLists()) {
+            push(ul);
+            const scroll = ul.closest('.scrollable.scrollable-y');
+            if (scroll) push(scroll);
+        }
+        if (scopes.length) return scopes;
+        const pushScope = (el) => {
+            if (!el || seen.has(el)) return;
+            if (left && left.contains(el)) return;
+            const hasUser = [...el.querySelectorAll('a.chatlist-chat[data-peer-id]')]
+                .some(n => userPeer(n.getAttribute('data-peer-id')));
+            if (!hasUser && el.id !== 'column-right') return;
+            push(el);
+        };
+        pushScope(document.querySelector('#column-right'));
+        for (const el of document.querySelectorAll('.sidebar-slider, .sidebar-content, .scrollable.scrollable-y')) {
+            pushScope(el);
+        }
+        if (scopes.length) return scopes;
+        const right = document.querySelector('#column-right');
+        return right ? [right] : [];
+    };
+"""
+SUBSCRIBER_PANEL_READY_JS = r"""() => {
+    const userPeer = (id) => /^[1-9]\d*$/.test(id || '');
+    const left = document.querySelector('#column-left');
+    const lists = [
+        ...document.querySelectorAll('.selector-list-section-container ul.chatlist'),
+        ...document.querySelectorAll('ul.chatlist[aria-label*="گفتگو"]'),
+    ];
+    for (const ul of lists) {
+        if (left && left.contains(ul)) continue;
+        for (const el of ul.querySelectorAll('a.chatlist-chat[data-peer-id]')) {
+            if (userPeer(el.getAttribute('data-peer-id'))) return true;
+        }
+    }
+    for (const el of document.querySelectorAll('a.chatlist-chat[data-peer-id]')) {
+        if (left && left.contains(el)) continue;
+        if (userPeer(el.getAttribute('data-peer-id'))) return true;
+    }
+    return false;
+}"""
+SUBSCRIBER_PANEL_ROWS_JS = (
+    r"""() => {"""
+    + SUBSCRIBER_PANEL_SCOPE_JS
+    + r"""
     const vis = (el) => {
         const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-        return r.width > 4 && r.height > 4 && s.display !== 'none' && s.visibility !== 'hidden';
+        return r.width > 2 && r.height > 2 && s.display !== 'none' && s.visibility !== 'hidden';
     };
-    const roots = [...document.querySelectorAll(
-        '.scrollable.scrollable-y, .sidebar-slider, .sidebar-content, .profile-content'
-    )].filter(vis);
-    const root = roots.find(r => r.querySelector('a.chatlist-chat[data-peer-id]'))
-        || roots[roots.length - 1] || document.body;
-    const top = root.getBoundingClientRect ? root.getBoundingClientRect().top : 0;
+    const rowName = (el) => {
+        const t = el.querySelector('.peer-title, .user-title .peer-title');
+        const n = (t?.innerText || t?.textContent || '').trim();
+        if (n) return n;
+        const labelled = (el.getAttribute('aria-labelledby') || '').split(/\s+/)[0];
+        const node = labelled && document.getElementById(labelled);
+        return (node?.innerText || node?.textContent || '').trim();
+    };
     const seen = new Set();
     const out = [];
-    for (const el of root.querySelectorAll('a.chatlist-chat[data-peer-id]')) {
-        if (!vis(el)) continue;
-        const id = el.getAttribute('data-peer-id') || '';
-        if (!/^\\d+$/.test(id) || seen.has(id)) continue;
-        seen.add(id);
-        const name = el.querySelector('.peer-title')?.innerText?.trim() || '';
-        out.push({id, name, pos: Math.round(el.getBoundingClientRect().top - top)});
+    for (const scope of subscriberScope()) {
+        const top = scope.getBoundingClientRect ? scope.getBoundingClientRect().top : 0;
+        for (const el of scope.querySelectorAll('a.chatlist-chat[data-peer-id]')) {
+            const id = el.getAttribute('data-peer-id') || '';
+            if (!userPeer(id) || seen.has(id)) continue;
+            if (!vis(el)) continue;
+            seen.add(id);
+            let name = rowName(el);
+            if (!name) name = 'مشترک ' + id;
+            out.push({id, name, pos: Math.round(el.getBoundingClientRect().top - top)});
+        }
     }
-    out.sort((a,b) => a.pos - b.pos);
+    if (!out.length) {
+        for (const scope of subscriberScope()) {
+            const top = scope.getBoundingClientRect ? scope.getBoundingClientRect().top : 0;
+            for (const el of scope.querySelectorAll('a.chatlist-chat[data-peer-id]')) {
+                const id = el.getAttribute('data-peer-id') || '';
+                if (!userPeer(id) || seen.has(id)) continue;
+                seen.add(id);
+                let name = rowName(el) || ('مشترک ' + id);
+                out.push({id, name, pos: Math.round((el.getBoundingClientRect().top || 0) - top)});
+            }
+        }
+    }
+    out.sort((a, b) => a.pos - b.pos);
     return out;
 }"""
-SUBSCRIBER_PANEL_SCROLL_EVAL = r"""(options) => {
+)
+SUBSCRIBER_PANEL_DIAG_JS = (
+    r"""() => {"""
+    + SUBSCRIBER_PANEL_SCOPE_JS
+    + r"""
+    const countIn = (root) => {
+        if (!root) return {pos: 0, neg: 0, all: 0};
+        let pos = 0, neg = 0, all = 0;
+        for (const el of root.querySelectorAll('a.chatlist-chat[data-peer-id]')) {
+            all++;
+            const id = el.getAttribute('data-peer-id') || '';
+            if (userPeer(id)) pos++;
+            else if (/^-\\d+$/.test(id)) neg++;
+        }
+        return {pos, neg, all};
+    };
+    const sampleIds = [];
+    const left = document.querySelector('#column-left');
+    for (const el of document.querySelectorAll('a.chatlist-chat[data-peer-id]')) {
+        if (left && left.contains(el)) continue;
+        const id = el.getAttribute('data-peer-id') || '';
+        if (userPeer(id) && sampleIds.length < 5) sampleIds.push(id);
+    }
+    const memberUl = document.querySelector(
+        '.selector-list-section-container ul.chatlist, ul.chatlist[aria-label*="گفتگو"]'
+    );
+    return {
+        scopes: subscriberScope().map(s => s.id || (s.className || '').slice(0, 48)),
+        memberList: countIn(memberUl),
+        columnRight: countIn(document.querySelector('#column-right')),
+        columnLeft: countIn(document.querySelector('#column-left')),
+        sampleUserIds: sampleIds,
+    };
+}"""
+)
+SUBSCRIBER_PANEL_SCROLL_EVAL = (
+    r"""(options) => {"""
+    + SUBSCRIBER_PANEL_SCOPE_JS
+    + r"""
     const vis = (el) => {
         const r = el.getBoundingClientRect(), s = getComputedStyle(el);
         return r.width > 4 && r.height > 4 && s.display !== 'none';
     };
-    const roots = [...document.querySelectorAll('.sidebar-slider, .sidebar-content, .profile-content')].filter(vis);
-    let scroller = roots.find(r => r.scrollHeight > r.clientHeight + 2) || roots[0];
+    let scroller = null;
+    const lists = subscriberMemberLists();
+  if (lists.length) {
+    const scroll = lists[0].closest('.scrollable.scrollable-y');
+    if (scroll && scroll.scrollHeight > scroll.clientHeight + 1) scroller = scroll;
+  }
+    for (const scope of subscriberScope()) {
+        const anchor = [...scope.querySelectorAll('a.chatlist-chat[data-peer-id]')]
+            .find(el => userPeer(el.getAttribute('data-peer-id')));
+        let node = anchor || scope;
+        while (node && node !== document.documentElement) {
+            const s = getComputedStyle(node);
+            if (node.clientHeight > 0 && /auto|scroll|overlay/.test(s.overflowY)
+                && node.scrollHeight > node.clientHeight + 1) {
+                scroller = node;
+                break;
+            }
+            node = node.parentElement;
+        }
+        if (scroller) break;
+    }
+    if (!scroller) {
+        const roots = subscriberScope();
+        scroller = roots.find(r => r.scrollHeight > r.clientHeight + 2) || roots[0];
+    }
     if (!scroller) return null;
     let e = scroller;
     let fallback = null;
@@ -368,6 +527,7 @@ SUBSCRIBER_PANEL_SCROLL_EVAL = r"""(options) => {
     if (next !== prev) scroller.scrollTo({top: next, behavior: 'instant'});
     return {before: prev, after: scroller.scrollTop, max: maximum};
 }"""
+)
 RESOLVE_SUBJECT_JS = r"""() => {
     const tryParse = (s) => { try { return JSON.parse(s); } catch { return null; } };
     const pick = (obj, depth = 0) => {
@@ -1411,11 +1571,26 @@ class Application:
                 self.license_client.account_states[str(self.account_id)] = "identity_mismatch"
             raise RuntimeError("اکانت ایتا با لایسنس این حساب یکی نیست؛ کلید فعال‌سازی جدید لازم است.")
 
-    def complete_license_bind(self, page):
+    def _resolve_signed_in_subject_with_wait(self, page, network=None, *, timeout_s: float = 25):
+        deadline = time.monotonic() + timeout_s
+        last_err: Exception | None = None
+        while time.monotonic() < deadline:
+            if network is not None:
+                self.check(page, network)
+            try:
+                return self.resolve_signed_in_subject(page)
+            except RuntimeError as exc:
+                last_err = exc
+                page.wait_for_timeout(400)
+        if last_err:
+            raise last_err
+        raise RuntimeError("شناسه حساب ایتا شناسایی نشد؛ ورود را کامل کنید و دوباره تلاش کنید.")
+
+    def complete_license_bind(self, page, network=None):
         client = self.license_client
         if client is None or not client.enforce or not self.license_id:
             return
-        subject = self.resolve_signed_in_subject(page)
+        subject = self._resolve_signed_in_subject_with_wait(page, network)
         local = {
             "id": self.account_id,
             "license_id": self.license_id,
@@ -1429,7 +1604,22 @@ class Application:
             if self.on_license_bound:
                 self.on_license_bound(subject, self.license_id)
             return
-        result = client.bind(None, subject, license_id=self.license_id)
+        from licensing.client import LicenseAPIError
+
+        try:
+            result = client.bind(None, subject, license_id=self.license_id)
+        except LicenseAPIError as exc:
+            msg = str(exc)
+            token = None
+            if self.license_token_provider:
+                try:
+                    token = self.license_token_provider()
+                except Exception:
+                    token = None
+            if token and ("توکن" in msg or "اتصال لایسنس با این دستگاه" in msg):
+                result = client.bind(token, subject)
+            else:
+                raise
         bound = result.get("bound_eitaa_subject") or subject
         self.bound_eitaa_subject = bound
         client.clear_pending_token()
@@ -1510,7 +1700,7 @@ class Application:
                 if page.locator(TAB).first.is_visible():
                     bind_ok = True
                     try:
-                        self.complete_license_bind(page)
+                        self.complete_license_bind(page, network)
                     except Exception as exc:
                         bind_ok = False
                         from licensing.user_messages import explain_license_error
@@ -1774,8 +1964,54 @@ class Application:
         self.check(page, network)
         return self._admin_chat_list(page)
 
+    def _open_channel_profile_sidebar(self, page, network):
+        """Open right profile sidebar from the chat header. Do not Escape afterward (it closes the sidebar)."""
+        self.check(page, network)
+        info = page.locator(
+            "#column-center .chat-info:visible, "
+            ".middle-column-header .chat-info:visible, "
+            "#middle-column .chat-info:visible"
+        )
+        if info.count() == 0:
+            info = page.locator(".chat-info:visible")
+        if info.count() == 0:
+            raise RuntimeError("نوار اطلاعات کانال در صفحه چت دیده نشد.")
+        edit = page.locator(
+            '#column-right button.btn-icon[aria-label="ویرایش"]:visible, '
+            '.sidebar-slider:visible button.btn-icon[aria-label="ویرایش"]'
+        )
+        if edit.count() >= 1:
+            try:
+                if edit.first.is_visible():
+                    return edit.first
+            except Exception:
+                pass
+        self.log("باز کردن سایدبار اطلاعات کانال…")
+        header = info.first
+        header.wait_for(state="visible", timeout=15000)
+        try:
+            header.click(timeout=6000)
+        except Exception:
+            header.click(timeout=6000, force=True)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            self.check(page, network)
+            if edit.count() >= 1:
+                try:
+                    if edit.first.is_visible():
+                        return edit.first
+                except Exception:
+                    return edit.first
+            page.wait_for_timeout(250)
+        raise RuntimeError("سایدبار اطلاعات کانال باز نشد (دکمه ویرایش دیده نشد).")
+
     def _open_channel_subscribers_panel(self, page, network, channel_peer_id):
         channel_peer_id = str(channel_peer_id)
+        if (
+            self._channel_subscribers_channel == channel_peer_id
+            and self._subscriber_panel_ready(page)
+        ):
+            return
         self.ensure_admin_tab(page, network)
         chats = self._admin_chat_list(page)
         row = chats.locator(
@@ -1785,36 +2021,48 @@ class Application:
         if row.count() == 0:
             raise RuntimeError(f"کانال {channel_peer_id} در فهرست مدیر دیده نشد.")
         row.first.scroll_into_view_if_needed(timeout=4000)
-        row.first.click(timeout=6000)
-        page.wait_for_timeout(500)
-        sidebar = page.locator(".sidebar-slider:visible, .sidebar-content:visible").last
-        sidebar.wait_for(state="visible", timeout=15000)
-        info = sidebar.locator(".chat-info").first
-        info.wait_for(state="visible", timeout=12000)
-        info.click(timeout=5000)
-        page.wait_for_timeout(450)
-        edit = sidebar.locator('button.btn-icon[aria-label="ویرایش"]')
-        if edit.count() == 0:
-            edit = sidebar.locator('button.btn-icon [data-icon="edit"]').locator("xpath=ancestor::button[1]")
-        edit.first.wait_for(state="visible", timeout=10000)
+        try:
+            row.first.click(timeout=6000)
+        except Exception:
+            row.first.click(timeout=6000, force=True)
+        page.wait_for_timeout(650)
+        page.locator(
+            f'#column-center .input-message-input[data-peer-id="{channel_peer_id}"], '
+            f'.input-message-input[data-peer-id="{channel_peer_id}"]'
+        ).first.wait_for(state="attached", timeout=12000)
+        edit = self._open_channel_profile_sidebar(page, network)
         self.log("ورود به ویرایش کانال…")
-        edit.first.click(timeout=5000, force=True)
-        page.wait_for_timeout(700)
+        try:
+            edit.click(timeout=6000)
+        except Exception:
+            edit.click(timeout=6000, force=True)
+        page.wait_for_timeout(800)
         if not self._click_channel_subscribers_entry(page):
             raise RuntimeError("گزینه «مشترکین» در ویرایش کانال پیدا نشد.")
         self.log("باز کردن فهرست مشترکین…")
         page.wait_for_timeout(600)
-        deadline = time.monotonic() + 25
+        try:
+            page.locator(SUBSCRIBER_CHAT_ROW).first.wait_for(state="attached", timeout=20000)
+        except Exception:
+            pass
+        try:
+            page.wait_for_function(SUBSCRIBER_PANEL_READY_JS, timeout=28000)
+        except Exception:
+            pass
+        deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             self.check(page, network)
             batch = page.evaluate(SUBSCRIBER_PANEL_ROWS_JS)
             if batch:
                 self.log(f"فهرست مشترکین باز شد ({len(batch)} ردیف دیده شد).")
+                self._channel_subscribers_channel = channel_peer_id
                 return
-            if self._click_sidebar_row(page, r"مشترک"):
-                page.wait_for_timeout(400)
-            page.wait_for_timeout(250)
-        raise RuntimeError("فهرست مشترکین پس از باز کردن کانال ظاهر نشد.")
+            page.wait_for_timeout(200)
+        diag = page.evaluate(SUBSCRIBER_PANEL_DIAG_JS)
+        raise RuntimeError(
+            "فهرست مشترکین پس از باز کردن کانال ظاهر نشد. "
+            f"diag={diag}"
+        )
 
     def _scroll_subscriber_panel(self, page, options):
         return page.evaluate(SUBSCRIBER_PANEL_SCROLL_EVAL, options)
@@ -1847,6 +2095,7 @@ class Application:
 
     def _iter_channel_subscribers(self, page, network, channel_id, channel_name):
         self._open_channel_subscribers_panel(page, network, channel_id)
+        self._channel_subscribers_channel = str(channel_id)
         seen = set()
         stuck_since = None
         load_grace = 12.0
@@ -1909,50 +2158,177 @@ class Application:
             return f"آخرین پیام شاخص لغو ({token})"
         return None
 
-    def _channel_after_pv(self, page):
+    def _subscriber_panel_ready(self, page):
         try:
-            page.keyboard.press("Escape")
-            page.wait_for_timeout(180)
+            return bool(page.evaluate(SUBSCRIBER_PANEL_READY_JS))
+        except Exception:
+            return False
+
+    def _channel_after_pv(self, page, network=None, channel_id=None):
+        """After PV: dismiss menus only — do not reset channel or Escape (closes subscribers sidebar)."""
+        self._dismiss_context_menu(page, keep_subscribers_sidebar=True)
+        channel_id = str(channel_id or self._channel_subscribers_channel or "")
+        if not channel_id or not network:
+            return
+        if self._subscriber_panel_ready(page):
+            return
+        try:
+            back = page.locator(
+                "#column-center .sidebar-close, "
+                "#column-center button.btn-icon[data-icon='back'], "
+                "#column-center .chat-info .btn-back"
+            )
+            if back.count() >= 1:
+                back.first.click(timeout=3000)
+                page.wait_for_timeout(400)
+        except Exception:
+            pass
+        if not self._subscriber_panel_ready(page):
+            try:
+                self._open_channel_subscribers_panel(page, network, channel_id)
+            except Exception:
+                pass
+
+    def _dismiss_context_menu(self, page, *, keep_subscribers_sidebar=False):
+        try:
+            menu = page.locator(".btn-menu:visible, .btn-menu.contextmenu:visible")
+            if menu.count() == 0:
+                return
+            page.evaluate(
+                """() => {
+                    const x = 12, y = 12;
+                    document.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, clientX: x, clientY: y}));
+                    document.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, clientX: x, clientY: y}));
+                    document.dispatchEvent(new MouseEvent('click', {bubbles: true, clientX: x, clientY: y}));
+                }"""
+            )
+            page.wait_for_timeout(120)
+            if page.locator(".btn-menu:visible").count() >= 1:
+                if keep_subscribers_sidebar or self._subscriber_panel_ready(page):
+                    page.evaluate(
+                        """() => {
+                            const row = document.querySelector(
+                                '.selector-list-section-container a.chatlist-chat[data-peer-id]'
+                            );
+                            if (row) row.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+                        }"""
+                    )
+                else:
+                    page.keyboard.press("Escape")
+                page.wait_for_timeout(80)
         except Exception:
             pass
 
-    def _dismiss_context_menu(self, page):
-        try:
-            page.keyboard.press("Escape")
-        except Exception:
-            pass
-        page.wait_for_timeout(80)
+    def _subscriber_row_locator(self, page, user_id):
+        uid = str(user_id)
+        return page.locator(
+            f'.selector-list-section-container a.chatlist-chat[data-peer-id="{uid}"], '
+            f'ul.chatlist[aria-label*="گفتگو"] a.chatlist-chat[data-peer-id="{uid}"], '
+            f'#column-right a.chatlist-chat[data-peer-id="{uid}"]'
+        )
+
+    def _open_row_context_menu(self, page, row):
+        row.scroll_into_view_if_needed(timeout=4000)
+        row.evaluate(
+            """el => {
+                const r = el.getBoundingClientRect();
+                const x = Math.round(r.left + Math.max(24, r.width * 0.45));
+                const y = Math.round(r.top + r.height / 2);
+                const base = {bubbles: true, cancelable: true, view: window, button: 2, buttons: 2, clientX: x, clientY: y};
+                el.dispatchEvent(new PointerEvent('pointerdown', base));
+                el.dispatchEvent(new MouseEvent('mousedown', base));
+                el.dispatchEvent(new MouseEvent('mouseup', base));
+                el.dispatchEvent(new MouseEvent('contextmenu', base));
+            }"""
+        )
+        page.wait_for_timeout(280)
+
+    def _click_send_message_menu(self, page):
+        items = page.locator(
+            ".btn-menu:visible .btn-menu-item, "
+            ".btn-menu.contextmenu:visible .btn-menu-item, "
+            '[role="menuitem"]:visible'
+        )
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            if items.count() >= 1:
+                send_item = items.filter(has_text=re.compile(r"ارسال\s*پیام"))
+                if send_item.count() >= 1:
+                    try:
+                        send_item.first.click(timeout=4000)
+                    except Exception:
+                        send_item.first.click(timeout=4000, force=True)
+                    return True
+                clicked = page.evaluate(
+                    r"""() => {
+                        const vis = (el) => {
+                            const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                            return r.width > 8 && r.height > 8 && s.display !== 'none';
+                        };
+                        const re = /ارسال\s*پیام/;
+                        for (const el of document.querySelectorAll('.btn-menu-item, [role="menuitem"]')) {
+                            if (!vis(el)) continue;
+                            const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                            if (re.test(text)) { el.click(); return true; }
+                        }
+                        return false;
+                    }"""
+                )
+                if clicked:
+                    return True
+            page.wait_for_timeout(200)
+        return False
 
     def _open_channel_member_pv(self, page, network, person):
         channel_id = str(person.get("channel_id") or "")
         user_id = str(person["id"])
         if not channel_id:
             raise RuntimeError("شناسه کانال برای این مشترک ذخیره نشده است.")
-        if self._channel_subscribers_channel != channel_id:
+        if self._channel_subscribers_channel != channel_id or not self._subscriber_panel_ready(page):
             self._open_channel_subscribers_panel(page, network, channel_id)
             self._channel_subscribers_channel = channel_id
-        row = page.locator(f'a.chatlist-chat[data-peer-id="{user_id}"]')
-        deadline = time.monotonic() + 18
+        else:
+            self.log(f"فهرست مشترکین باز است؛ شروع با «{person.get('name')}»…")
+        row = self._subscriber_row_locator(page, user_id)
+        deadline = time.monotonic() + 22
         while time.monotonic() < deadline:
             self.check(page, network)
-            if row.count() >= 1 and row.first.is_visible():
-                break
+            if row.count() >= 1:
+                try:
+                    if row.first.is_visible():
+                        break
+                except Exception:
+                    break
             self._scroll_subscriber_panel(page, {"mode": "advance", "stride": 0.45})
-            page.wait_for_timeout(250)
+            page.wait_for_timeout(220)
         if row.count() == 0:
             self._scroll_subscriber_panel(page, {"mode": "top"})
+            row = self._subscriber_row_locator(page, user_id)
+        if row.count() == 0:
             raise RuntimeError(f"مشترک {person.get('name')} (شناسه {user_id}) در فهرست کانال دیده نشد.")
-        row.first.scroll_into_view_if_needed(timeout=4000)
-        row.first.click(button="right", timeout=5000)
-        page.wait_for_timeout(200)
-        send_item = page.locator('.btn-menu.contextmenu:visible .btn-menu-item').filter(
-            has_text=re.compile(r"ارسال\s*پیام")
-        )
-        if send_item.count() == 0:
-            self._dismiss_context_menu(page)
+        self.log(f"راست‌کلیک روی «{person.get('name')}»…")
+        opened = False
+        for attempt in range(3):
+            self.check(page, network)
+            self._dismiss_context_menu(page, keep_subscribers_sidebar=True)
+            target = row.first
+            try:
+                target.scroll_into_view_if_needed(timeout=4000)
+                target.click(button="right", timeout=5000, force=True)
+            except Exception:
+                try:
+                    self._open_row_context_menu(page, target)
+                except Exception:
+                    continue
+            page.wait_for_timeout(320)
+            if self._click_send_message_menu(page):
+                opened = True
+                break
+            self._dismiss_context_menu(page, keep_subscribers_sidebar=True)
+            page.wait_for_timeout(200)
+        if not opened:
             raise RuntimeError("منوی راست‌کلیک «ارسال پیام» را نشان نداد.")
-        send_item.first.click(timeout=4000)
-        page.wait_for_timeout(500)
+        page.wait_for_timeout(450)
         editor = self._wait_chat_editor_for_peer(page, network, user_id, timeout_s=14)
         if not editor:
             raise RuntimeError(f"پس از «ارسال پیام» کادر چت برای {user_id} باز نشد.")
@@ -2508,7 +2884,6 @@ class Application:
             for ch in channels:
                 self.check(page, network)
                 self.log(f"شروع مشترکین کانال «{ch['name']}»…")
-                self._channel_subscribers_channel = None
                 for person in self._iter_channel_subscribers(page, network, ch["id"], ch["name"]):
                     self.check(page, network)
                     uid = person["id"]
@@ -2534,9 +2909,15 @@ class Application:
                             skipped += 1
                             self._remember_channel_recipient(person, "cancelled", post)
                             self.log(f"{person['name']}: رد شد ({post})")
-                            self._channel_after_pv(page)
+                            self._channel_after_pv(page, network, ch["id"])
                             continue
-                        chat = page.locator(f'a.chatlist-chat[data-peer-id="{uid}"]')
+                        editor = self._wait_chat_editor_for_peer(page, network, uid, timeout_s=12)
+                        if not editor:
+                            raise RuntimeError("کادر پیام گفتگوی خصوصی بعد از «ارسال پیام» دیده نشد.")
+                        chat = page.locator(
+                            f"#column-center .chat-info[data-peer-id='{uid}'], "
+                            f"#column-center a.chatlist-chat[data-peer-id='{uid}']"
+                        )
                         person["status"] = "pending"
                         self.deliver_open_chat(page, network, person, send_key, chat, chats=None)
                         sent += 1
@@ -2544,14 +2925,14 @@ class Application:
                         self.log(
                             f"{person['name']}: ثبت ارسال، {time.perf_counter() - start:.2f} ثانیه"
                         )
-                        self._channel_after_pv(page)
+                        self._channel_after_pv(page, network, ch["id"])
                     except Exception as exc:
                         if self._is_fatal_send_error(exc):
                             raise
                         skipped += 1
                         self._remember_channel_recipient(person, "cancelled", str(exc)[:200])
                         self.log(f"{person['name']}: رد شد ({str(exc)[:120]})")
-                        self._channel_after_pv(page)
+                        self._channel_after_pv(page, network, ch["id"])
                         continue
                 self.log(f"پایان کانال «{ch['name']}».")
 
@@ -2683,19 +3064,30 @@ class Application:
         except Exception:
             pass
 
+    def _pv_editor_locator(self, page, peer_id: str):
+        pid = str(peer_id)
+        center = page.locator(
+            f"#column-center div.input-message-input[role='textbox'][data-peer-id='{pid}']"
+            f":not(.input-field-input-fake)"
+        )
+        if center.count() >= 1:
+            return center.first
+        return page.locator(
+            f"div.input-message-input[role='textbox'][data-peer-id='{pid}']"
+            f":not(.input-field-input-fake)"
+        ).first
+
     def _wait_chat_editor_for_peer(self, page, network, peer_id: str, *, timeout_s: float = 14):
         pid = str(peer_id)
-        selector = f'div.input-message-input[role="textbox"][data-peer-id="{pid}"]:not(.input-field-input-fake)'
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             self.check(page, network)
-            editor = page.locator(selector)
-            if editor.count() == 1:
-                try:
-                    if editor.first.is_visible():
-                        return editor.first
-                except Exception:
-                    pass
+            editor = self._pv_editor_locator(page, pid)
+            try:
+                if editor.count() >= 1 and editor.is_visible():
+                    return editor
+            except Exception:
+                pass
             page.wait_for_timeout(200)
         return None
 
@@ -2737,15 +3129,12 @@ class Application:
     def ensure_chat_editor(self, page, network, person, chat, chats=None):
         if (self.state or {}).get("source") == "channel_subscribers":
             pid = str(person["id"])
-            selector = f'div.input-message-input[role="textbox"][data-peer-id="{pid}"]:not(.input-field-input-fake)'
-            editor = page.locator(selector)
+            editor = self._pv_editor_locator(page, pid)
             try:
                 editor.wait_for(state="visible", timeout=10000)
-                if editor.count() == 1:
-                    return editor
+                return editor
             except Exception as exc:
                 raise RuntimeError(f"کادر پیام برای مشترک {pid} دیده نشد: {exc}") from exc
-            raise RuntimeError("کادر پیام مشترک کانال یکتا نیست.")
         if (self.state or {}).get("source") == "phone_list":
             pid = str(person.get("peer_id") or person["id"])
             person = dict(person, id=pid)
@@ -3370,13 +3759,16 @@ class Application:
         raise RuntimeError("جست‌وجوی ایتا گفتگوی موردنظر را نشان نداد.")
 
     def dismiss_eitaa_search(self, page):
-        """Close search only when its panel is actually visible — never during normal personal browse."""
+        """Close only the Eitaa search overlay. Do not Escape chat editor or sidebars."""
         try:
-            panel = page.locator(".search-super:visible, #search-container .search-super:visible, .search-super-content:visible")
-            if panel.count() == 0:
-                return
-            page.keyboard.press("Escape")
-            page.wait_for_timeout(280)
+            for _ in range(3):
+                panel = page.locator(
+                    ".search-super:visible, #search-container .search-super:visible, .search-super-content:visible"
+                )
+                if panel.count() == 0:
+                    return
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(220)
         except Exception:
             pass
 
@@ -3604,31 +3996,70 @@ class Application:
                 page.wait_for_timeout(120)
         raise RuntimeError("آماده‌سازی کادر پیام ناموفق بود؛ بدون ارسال متوقف شد: " + last_error[:250])
 
+    def _editor_peer_id(self, editor):
+        try:
+            return str(editor.get_attribute("data-peer-id") or "")
+        except Exception:
+            return ""
+
     def click_composer_send(self, page, editor, send_key):
+        peer_id = self._editor_peer_id(editor)
         try:
             editor.click(timeout=1500, force=True)
         except Exception:
             pass
-        box = page.evaluate("""() => {
-            const vis = (el) => {
-                const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-                return r.width > 8 && r.height > 8 && s.display !== 'none' && s.visibility !== 'hidden';
-            };
-            const root = document.querySelector('.chat-input')
-                || document.querySelector('.new-message-wrapper')
-                || document.querySelector('.middle-column-footer');
-            if (!root) return null;
-            const btns = [...root.querySelectorAll('button.btn-send, button.send, .btn-circle.btn-send')]
-                .filter(b => vis(b) && !b.classList.contains('edit'));
-            const btn = btns.find(b => !b.disabled) || btns[btns.length - 1];
-            if (!btn || btn.disabled) return null;
-            const r = btn.getBoundingClientRect();
-            return {x: r.x + r.width / 2, y: r.y + r.height / 2};
-        }""")
-        if box:
+        box = page.evaluate(
+            """(pid) => {
+                const vis = (el) => {
+                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                    return r.width > 8 && r.height > 8 && s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                let root = null;
+                if (pid) {
+                    const ed = document.querySelector(
+                        'div.input-message-input[role="textbox"][data-peer-id="' + pid + '"]:not(.input-field-input-fake)'
+                    );
+                    if (ed) {
+                        root = ed.closest(
+                            '.chat-input, .new-message-wrapper, .middle-column-footer, .chat-input-wrapper'
+                        );
+                    }
+                }
+                if (!root) {
+                    root = document.querySelector('#column-center .chat-input')
+                        || document.querySelector('.chat-input')
+                        || document.querySelector('.new-message-wrapper')
+                        || document.querySelector('.middle-column-footer');
+                }
+                if (!root) return null;
+                const btns = [...root.querySelectorAll('button.btn-send, button.send, .btn-circle.btn-send')]
+                    .filter(b => vis(b) && !b.classList.contains('edit'));
+                const btn = btns.find(b => !b.disabled) || btns[btns.length - 1];
+                if (!btn) return null;
+                const r = btn.getBoundingClientRect();
+                return {x: r.x + r.width / 2, y: r.y + r.height / 2, disabled: !!btn.disabled};
+            }""",
+            peer_id,
+        )
+        if box and not box.get("disabled"):
             page.mouse.click(box["x"], box["y"])
             return "mouse"
+        if peer_id:
+            send = page.locator(
+                f"div.input-message-input[data-peer-id='{peer_id}']"
+            ).locator(
+                "xpath=ancestor::*[contains(@class,'chat-input') or "
+                "contains(@class,'middle-column-footer') or contains(@class,'new-message-wrapper')][1]"
+            ).locator("button.btn-send:not(.edit)")
+            if send.count() >= 1:
+                try:
+                    send.first.click(timeout=2000, force=True)
+                    return "click"
+                except Exception:
+                    send.first.click(timeout=2000, force=True)
+                    return "click"
         send = page.locator(
+            "#column-center .chat-input button.btn-send:not(.edit), "
             ".chat-input button.btn-send:not(.edit), "
             ".new-message-wrapper button.btn-send:not(.edit), "
             ".middle-column-footer button.btn-send:not(.edit)"
@@ -3639,36 +4070,49 @@ class Application:
         editor.press(send_key)
         return "key"
 
-    def wait_submit(self, page, editor, network, timeout=6, before=None):
+    def wait_submit(self, page, editor, network, timeout=6, before=None, peer_id=None):
+        channel_pv = (self.state or {}).get("source") == "channel_subscribers"
+        peer_id = peer_id or self._editor_peer_id(editor)
         deadline = time.monotonic() + max(6, timeout)
         while time.monotonic() < deadline:
             self.check(page, network)
-            cleared = editor.count() == 1 and not norm(editor.inner_text(timeout=1000))
+            try:
+                cleared = editor.count() >= 1 and not norm(editor.inner_text(timeout=1000))
+            except Exception:
+                cleared = False
             if cleared:
                 if before is not None:
-                    snap = self.outgoing_snapshot(page)
+                    snap = self.outgoing_snapshot(page, peer_id)
                     newer = (snap.get("n", 0) > (before or {}).get("n", 0)) or (
                         snap.get("mid") and snap.get("mid") != (before or {}).get("mid")
                     )
                     if newer:
                         return
+                    if channel_pv:
+                        return
                 else:
                     page.wait_for_timeout(500)
                     self.check(page, network)
-                    if editor.count() == 1 and not norm(editor.inner_text(timeout=1000)):
-                        return
+                    try:
+                        if editor.count() >= 1 and not norm(editor.inner_text(timeout=1000)):
+                            return
+                    except Exception:
+                        pass
             page.wait_for_timeout(100)
         raise RuntimeError("پیام در گفتگو دیده نشد؛ احتمالاً فقط پیش‌نویس مانده است.")
 
     def submit_composer_text(self, page, editor, send_key, network):
-        before = self.outgoing_snapshot(page)
+        peer_id = self._editor_peer_id(editor)
+        before = self.outgoing_snapshot(page, peer_id)
         last = None
         for attempt in range(3):
             self.check(page, network)
             try:
                 how = self.click_composer_send(page, editor, send_key)
                 wait_for = min(20, max(10, 8 + len((self.state or {}).get("message") or "") // 200))
-                self.wait_submit(page, editor, network, timeout=wait_for, before=before)
+                self.wait_submit(
+                    page, editor, network, timeout=wait_for, before=before, peer_id=peer_id,
+                )
                 return how
             except Exception as exc:
                 last = exc
@@ -3682,14 +4126,18 @@ class Application:
                 break
         raise RuntimeError(str(last)[:300] if last else "ارسال متن ناموفق بود.")
 
-    def outgoing_snapshot(self, page):
+    def outgoing_snapshot(self, page, peer_id=None):
         try:
-            return page.evaluate("""() => {
+            return page.evaluate(
+                """(pid) => {
                 const vis = (el) => {
                     const r = el.getBoundingClientRect(), s = getComputedStyle(el);
                     return r.width > 4 && r.height > 4 && s.display !== 'none' && s.visibility !== 'hidden';
                 };
-                const bubbles = [...document.querySelectorAll('.bubble[data-mid], .bubble')].filter(vis);
+                let scope = document;
+                const center = document.querySelector('#column-center');
+                if (center) scope = center;
+                const bubbles = [...scope.querySelectorAll('.bubble[data-mid], .bubble')].filter(vis);
                 const out = bubbles.filter(b =>
                     b.classList.contains('is-out') || b.classList.contains('out') ||
                     b.classList.contains('own') || b.classList.contains('from-me')
@@ -3698,9 +4146,12 @@ class Application:
                 return {
                     n: out.length,
                     mid: last ? (last.getAttribute('data-mid') || '') : '',
-                    hasMedia: !!(last && last.querySelector('.attachment, .media-photo, .media-video, img, video, .document, audio'))
+                    hasMedia: !!(last && last.querySelector('.attachment, .media-photo, .media-video, img, video, .document, audio')),
+                    peer: pid || ''
                 };
-            }""") or {"n": 0, "mid": "", "hasMedia": False}
+            }""",
+                peer_id or "",
+            ) or {"n": 0, "mid": "", "hasMedia": False}
         except Exception:
             return {"n": 0, "mid": "", "hasMedia": False}
 

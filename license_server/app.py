@@ -132,7 +132,12 @@ def bind_account(body: BindBody, request: Request):
             raise HTTPException(status_code=400, detail="توکن لایسنس نامعتبر یا منقضی شده است.")
         with db.transaction() as conn:
             lic = db.get_license(conn, license_id)
-        if lic is None or lic["install_id"] != install_id or lic["status"] != "pending_bind":
+        if lic is None or lic["install_id"] != install_id:
+            raise HTTPException(
+                status_code=400,
+                detail="اتصال لایسنس با این دستگاه ممکن نیست؛ کلید را دوباره فعال کنید.",
+            )
+        if lic["status"] not in ("pending_bind", "active"):
             raise HTTPException(
                 status_code=400,
                 detail="اتصال لایسنس با این دستگاه ممکن نیست؛ کلید را دوباره فعال کنید.",
