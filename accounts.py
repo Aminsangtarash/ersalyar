@@ -36,21 +36,44 @@ class AccountStore:
         self.validate()
 
     def _maybe_migrate(self):
-        if self.doc.get("version") == 2:
-            return
-        if self.doc.get("version") != 1:
+        ver = self.doc.get("version")
+        if ver not in (1, 2):
             raise ValueError("فایل حساب‌ها نامعتبر است؛ هیچ نشست یا ارسالی تغییر نکرد.")
+        changed = ver != 2
         rows = []
-        for row in self.doc.get("accounts", []):
-            rows.append({**row, **_blank_license_fields()})
-        self.doc = {"version": 2, "current": self.doc.get("current", "default"), "accounts": rows}
-        self.save()
+        for row in self.doc.get("accounts") or []:
+            item = dict(row)
+            for key, value in _blank_license_fields().items():
+                if key not in item:
+                    item[key] = value
+                    changed = True
+            if item.get("send_key") not in ("Enter", "Control+Enter"):
+                item["send_key"] = "Enter"
+                changed = True
+            lid = item.get("license_id")
+            if lid is not None and not (isinstance(lid, str) and lid.strip()):
+                item["license_id"] = None
+                changed = True
+            subj = item.get("bound_eitaa_subject")
+            if subj is not None and not isinstance(subj, str):
+                item["bound_eitaa_subject"] = str(subj)
+                changed = True
+            rows.append(item)
+        current = self.doc.get("current", "default")
+        ids = {r.get("id") for r in rows}
+        if current not in ids:
+            current = "default" if "default" in ids else (rows[0]["id"] if rows else "default")
+            changed = True
+        self.doc = {"version": 2, "current": current, "accounts": rows}
+        if changed:
+            self.save()
 
     def validate(self):
         rows = self.doc.get("accounts", [])
         ids = [r.get("id") for r in rows]
         if (
             self.doc.get("version") != 2
+            or not rows
             or len(ids) != len(set(ids))
             or "default" not in ids
             or self.doc.get("current") not in ids

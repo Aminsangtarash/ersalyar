@@ -607,28 +607,33 @@ class Application:
     def load(self):
         if not self.current.exists():
             return
-        raw = read_json(self.current)
-        cid = raw.get("id", "")
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", cid):
-            raise RuntimeError("Invalid campaign record")
-        self.state = read_json(self.data_dir / f"campaign_{cid}.json")
-        people = self.state.get("recipients", [])
-        ids = [r.get("id") for r in people]
-        imported=self.state.get("source")=="consent_csv"
-        phone_list=self.state.get("source")=="phone_list"
-        walking=self.state.get("source")=="walk_personal"
-        if ((not people and not walking) or (not imported and not phone_list and not walking and len(people)>MAX_RECIPIENTS)
-                or len(set(ids)) != len(ids)
-                or any(r.get("status") not in {"pending", "sending", "submitted", "unknown", "cancelled"} for r in people)):
-            raise RuntimeError("Invalid campaign record. No messages will be sent.")
-        if not phone_list:
-            if any(not isinstance(i, str) or not re.fullmatch(r"\d+", i) for i in ids):
+        try:
+            raw = read_json(self.current)
+            cid = raw.get("id", "")
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", cid):
+                raise RuntimeError("Invalid campaign record")
+            self.state = read_json(self.data_dir / f"campaign_{cid}.json")
+            people = self.state.get("recipients", [])
+            ids = [r.get("id") for r in people]
+            imported=self.state.get("source")=="consent_csv"
+            phone_list=self.state.get("source")=="phone_list"
+            walking=self.state.get("source")=="walk_personal"
+            if ((not people and not walking) or (not imported and not phone_list and not walking and len(people)>MAX_RECIPIENTS)
+                    or len(set(ids)) != len(ids)
+                    or any(r.get("status") not in {"pending", "sending", "submitted", "unknown", "cancelled"} for r in people)):
                 raise RuntimeError("Invalid campaign record. No messages will be sent.")
-        else:
-            if any(not isinstance(i, str) or not re.fullmatch(r"\d{10,15}", i) for i in ids):
-                raise RuntimeError("Invalid campaign record. No messages will be sent.")
-        if imported:
-            for person in people:validate_consent(person)
+            if not phone_list:
+                if any(not isinstance(i, str) or not re.fullmatch(r"\d+", i) for i in ids):
+                    raise RuntimeError("Invalid campaign record. No messages will be sent.")
+            else:
+                if any(not isinstance(i, str) or not re.fullmatch(r"\d{10,15}", i) for i in ids):
+                    raise RuntimeError("Invalid campaign record. No messages will be sent.")
+            if imported:
+                for person in people:validate_consent(person)
+        except Exception as exc:
+            self.state = None
+            self.log("گزارش ارسال قبلی خوانده نشد؛ برنامه بدون آن باز شد. " + str(exc)[:180])
+            return
         changed = False
         for person in people:
             if person["status"] == "sending":
@@ -1353,9 +1358,11 @@ class Application:
             if imported:
                 for r in recipients:validate_consent(r)
             text = payload.get("message", "")
-            if not isinstance(text, str) or len(text) > 4000:
+            if not isinstance(text, str):
                 raise ValueError("حداکثر ۴۰۰۰ کاراکتر وارد کنید.")
-            text = text.strip()
+            text = self.message_for_send(text.strip())
+            if len(text) > 4000:
+                raise ValueError("حداکثر ۴۰۰۰ کاراکتر وارد کنید.")
             selected_path = payload.get("media_path")
             selected_kind = payload.get("media_type") or "text"
             if selected_kind not in ("text", *MEDIA_EXTENSIONS):
@@ -1421,9 +1428,11 @@ class Application:
 
     def _store_media(self, payload):
         text = payload.get("message", "")
-        if not isinstance(text, str) or len(text) > 4000:
+        if not isinstance(text, str):
             raise ValueError("حداکثر ۴۰۰۰ کاراکتر وارد کنید.")
-        text = text.strip()
+        text = self.message_for_send(text.strip())
+        if len(text) > 4000:
+            raise ValueError("حداکثر ۴۰۰۰ کاراکتر وارد کنید.")
         selected_path = payload.get("media_path")
         selected_kind = payload.get("media_type") or "text"
         if selected_kind not in ("text", *MEDIA_EXTENSIONS):
@@ -1626,10 +1635,7 @@ class Application:
                         actual=chat.locator(".peer-title").first.inner_text(timeout=3000)
                         if norm(actual)!=norm(person["name"]):
                             raise RuntimeError("نام مخاطب در ایتا با فهرست رضایت یکسان نیست؛ فهرست را بررسی کنید.")
-                    self.deliver_open_chat(
-                        page, network, person, send_key, chat,
-                        chats=None if phone_list else chats,
-                    )
+                    self.deliver_open_chat(page, network, person, send_key, chat, chats=chats)
                     self.log(f"{person['name']}: ثبت ارسال در رابط کاربری، {time.perf_counter()-start:.2f} ثانیه")
                     if phone_list:
                         self._ensure_phone_list_add_screen(page, network)
@@ -1642,6 +1648,8 @@ class Application:
                             self._ensure_phone_list_add_screen(page, network)
                         except Exception as nav_exc:
                             self.log("بازگشت به صفحه افزودن مخاطب: " + str(nav_exc)[:120])
+                    else:
+                        chats = self.ensure_personal_tab(page, network, wait_list=False)
                     continue
             with self.mutex:
                 self.state["paused"] = False
@@ -1820,53 +1828,29 @@ class Application:
             f"گفتگو باز نشد؛ کادر پیام برای شناسه {pid} آماده نشد. {last_error[:160]}"
         )
 
-    def _resolve_composer_editor(self, page, person):
-        pid = self.chat_peer_id(person)
-        scoped = (
-            f'#column-center .chat-input div.input-message-input[role="textbox"][data-peer-id="{pid}"]:not(.input-field-input-fake), '
-            f'.middle-column-footer div.input-message-input[role="textbox"][data-peer-id="{pid}"]:not(.input-field-input-fake)'
-        )
-        primary = page.locator(scoped)
-        if primary.count() >= 1:
-            primary.first.wait_for(state="visible", timeout=8000)
-            return primary.first
-        generic = page.locator(
-            "#column-center .chat-input .input-message-input[role='textbox']:not(.input-field-input-fake), "
-            ".middle-column-footer .input-message-input[role='textbox']:not(.input-field-input-fake)"
-        )
-        if generic.count() >= 1:
-            generic.first.wait_for(state="visible", timeout=8000)
-            return generic.first
-        raise RuntimeError(f"کادر پیام برای شناسه {pid} دیده نشد.")
-
     def ensure_chat_editor(self, page, network, person, chat, chats=None):
-        pid = self.chat_peer_id(person)
-        phone_list = (self.state or {}).get("source") == "phone_list"
+        if (self.state or {}).get("source") == "phone_list":
+            pid = str(person.get("peer_id") or person["id"])
+            person = dict(person, id=pid)
+            if chat is None or chat.count() == 0:
+                chat = self._phone_list_chat_row(page, pid)
+        pid = person["id"]
         selector = f'div.input-message-input[role="textbox"][data-peer-id="{pid}"]:not(.input-field-input-fake)'
         last_error = "کادر پیام دیده نشد."
         current_chat = chat
-        if phone_list and (current_chat is None or current_chat.count() == 0):
-            current_chat = self._phone_list_chat_row(page, pid)
         for attempt in range(4):
             self.check(page, network)
             self.close_media_dialog(page)
-            if not phone_list or attempt > 0:
-                try:
-                    page.keyboard.press("Escape")
-                except Exception:
-                    pass
-            page.wait_for_timeout(80 if attempt else 0)
             try:
-                if current_chat is not None and current_chat.count() >= 1:
-                    current_chat.click(timeout=3500, force=True)
-                elif phone_list:
-                    self._phone_list_chat_row(page, pid).click(timeout=3500, force=True)
-                else:
-                    raise RuntimeError("ردیف گفتگو پیدا نشد.")
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            page.wait_for_timeout(60 if attempt else 0)
+            try:
+                current_chat.click(timeout=3500, force=True)
             except Exception:
                 try:
-                    if current_chat is not None:
-                        current_chat.evaluate("el => el.click()")
+                    current_chat.evaluate("el => el.click()")
                 except Exception as exc:
                     last_error = str(exc)
             wait_ms = 7000 if attempt >= 2 else 5000
@@ -1874,30 +1858,22 @@ class Application:
             try:
                 editor.wait_for(state="visible", timeout=wait_ms)
                 if editor.count() == 1:
-                    try:
-                        editor.first.click(timeout=2000, force=True)
-                    except Exception:
-                        pass
-                    return editor.first
+                    return editor
                 last_error = "کادر واقعی پیام یکتا نیست."
             except Exception as exc:
                 last_error = str(exc)
             if attempt == 1 and chats is not None:
                 self.log(f"{person.get('name')}: گفتگو باز نشد؛ یک گفتگوی دیگر باز می‌شود و دوباره تلاش می‌شود…")
                 self._nudge_chat_list(page, chats, pid)
-            if phone_list and attempt >= 1:
-                current_chat = self._phone_list_chat_row(page, pid)
-            elif attempt >= 2 and chats is not None:
-                proxy = dict(person, id=pid)
-                current_chat = self.resolve_chat_row(page, network, chats, proxy, search_name=None)
+            if attempt >= 2 and chats is not None:
+                current_chat = self.resolve_chat_row(page, network, chats, person, search_name=None)
             elif attempt >= 2:
                 current_chat = page.locator(f'a.chatlist-chat[data-peer-id="{pid}"]').first
         raise RuntimeError(f"گفتگو باز نشد؛ کادر پیام برای شناسه {pid} آماده نشد. {last_error[:200]}")
 
     def deliver_open_chat(self, page, network, person, send_key, chat, chats=None):
-        self.ensure_chat_editor(page, network, person, chat, chats)
-        editor = self._resolve_composer_editor(page, person)
-        self.enforce_send_policy(page, network, person)
+        pid = person["id"]
+        editor = self.ensure_chat_editor(page, network, person, chat, chats)
         draft = norm(editor.inner_text(timeout=3000))
         if draft:
             self.write_editor(page, editor, "", network)
@@ -1906,19 +1882,16 @@ class Application:
             person["status"] = "sending"
             person["attempted_at"] = now()
             self.save()
-        phone_list = (self.state or {}).get("source") == "phone_list"
         if attachment_path(self.state):
-            editor = self._resolve_composer_editor(page, person)
             self.auto_media(page, network, person, editor, send_key)
             self.dismiss_compose_menus(page)
         elif self.state.get("review_required"):
             self.guided_text(page, network, person, editor)
         else:
-            editor = self._resolve_composer_editor(page, person)
             self.write_editor(page, editor, self.state["message"], network)
             self.check(page, network)
-            how = self.submit_composer_text(page, editor, send_key, network, phone_list=phone_list)
-            self.log("ارسال متن: کلید " + send_key)
+            how = self.submit_composer_text(page, editor, send_key, network)
+            self.log("ارسال متن: " + ("دکمه ارسال" if how != "key" else "کلید " + send_key))
         with self.mutex:
             person["status"] = "submitted"
             person["submitted_at"] = now()
@@ -2531,9 +2504,8 @@ class Application:
         peer_id = editor.get_attribute("data-peer-id") or ""
         last_error = "کادر واقعی پیام به مقدار موردنظر نرسید."
         fill_timeout = min(15000, 5000 + len(value) // 8)
-        phone_list = (self.state or {}).get("source") == "phone_list"
-        verify_deadline = 1.2 if phone_list else min(12.0, 3.0 + len(value) / 280)
-        for attempt in range(1 if phone_list else 3):
+        verify_deadline = min(12.0, 3.0 + len(value) / 280)
+        for attempt in range(3):
             self.check(page, network)
             if editor.count() != 1:
                 raise RuntimeError("کادر گیرنده تغییر کرد؛ هیچ پیام جدیدی ارسال نشد.")
@@ -2548,15 +2520,11 @@ class Application:
                     let el = null;
                     if (pid) {
                         el = document.querySelector(
-                            '#column-center .chat-input div.input-message-input[role="textbox"][data-peer-id="' + pid + '"]:not(.input-field-input-fake)'
-                        ) || document.querySelector(
                             'div.input-message-input[role="textbox"][data-peer-id="' + pid + '"]:not(.input-field-input-fake)'
                         );
                     }
                     if (!el) {
                         el = document.querySelector(
-                            '#column-center .chat-input .input-message-input[role="textbox"]:not(.input-field-input-fake)'
-                        ) || document.querySelector(
                             '.chat-input .input-message-input[role="textbox"]:not(.input-field-input-fake)'
                         );
                     }
@@ -2594,104 +2562,77 @@ class Application:
         raise RuntimeError("آماده‌سازی کادر پیام ناموفق بود؛ بدون ارسال متوقف شد: " + last_error[:250])
 
     def click_composer_send(self, page, editor, send_key):
-        """Send with the account key (Enter / Ctrl+Enter) on the open chat composer only."""
-        self.dismiss_eitaa_search(page)
-        pid = ""
         try:
-            pid = str(editor.get_attribute("data-peer-id") or "")
+            editor.click(timeout=1500, force=True)
         except Exception:
             pass
-        box = page.evaluate(
-            """(pid) => {
-                const vis = (el) => {
-                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-                    return r.width > 12 && r.height > 12 && s.display !== 'none' && s.visibility !== 'hidden'
-                        && Number(s.opacity) !== 0;
-                };
-                for (const el of document.querySelectorAll(
-                    'input.input-search-input, .input-search-input, .sidebar-search input'
-                )) {
-                    try { el.blur(); } catch (e) {}
-                }
-                const selectors = [];
-                if (pid) {
-                    selectors.push(
-                        '#column-center .chat-input div.input-message-input[role="textbox"][data-peer-id="'
-                        + pid + '"]:not(.input-field-input-fake)'
-                    );
-                    selectors.push(
-                        '.middle-column-footer div.input-message-input[role="textbox"][data-peer-id="'
-                        + pid + '"]:not(.input-field-input-fake)'
-                    );
-                }
-                selectors.push(
-                    '#column-center .chat-input div.input-message-input[role="textbox"]:not(.input-field-input-fake)'
-                );
-                for (const sel of selectors) {
-                    const el = [...document.querySelectorAll(sel)].find(vis);
-                    if (!el) continue;
-                    el.focus();
-                    const r = el.getBoundingClientRect();
-                    return {x: r.x + Math.min(48, r.width / 2), y: r.y + r.height / 2};
-                }
-                return null;
-            }""",
-            pid,
-        )
+        box = page.evaluate("""() => {
+            const vis = (el) => {
+                const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                return r.width > 8 && r.height > 8 && s.display !== 'none' && s.visibility !== 'hidden';
+            };
+            const root = document.querySelector('.chat-input')
+                || document.querySelector('.new-message-wrapper')
+                || document.querySelector('.middle-column-footer');
+            if (!root) return null;
+            const btns = [...root.querySelectorAll('button.btn-send, button.send, .btn-circle.btn-send')]
+                .filter(b => vis(b) && !b.classList.contains('edit'));
+            const btn = btns.find(b => !b.disabled) || btns[btns.length - 1];
+            if (!btn || btn.disabled) return null;
+            const r = btn.getBoundingClientRect();
+            return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+        }""")
         if box:
             page.mouse.click(box["x"], box["y"])
-        else:
-            editor.click(timeout=2500)
-        page.wait_for_timeout(50)
-        key = send_key if send_key == "Control+Enter" else "Enter"
-        page.keyboard.press(key)
+            return "mouse"
+        send = page.locator(
+            ".chat-input button.btn-send:not(.edit), "
+            ".new-message-wrapper button.btn-send:not(.edit), "
+            ".middle-column-footer button.btn-send:not(.edit)"
+        )
+        if send.count():
+            send.last.click(timeout=2000, force=True)
+            return "click"
+        editor.press(send_key)
         return "key"
 
-    def wait_submit(self, page, editor, network, timeout=6, before=None, *, phone_list=False):
-        deadline = time.monotonic() + max(2.5, min(timeout, 5 if phone_list else timeout))
+    def wait_submit(self, page, editor, network, timeout=6, before=None):
+        deadline = time.monotonic() + max(6, timeout)
         while time.monotonic() < deadline:
             self.check(page, network)
-            try:
-                empty = editor.count() != 1 or not norm(editor.inner_text(timeout=600))
-            except Exception:
-                empty = True
-            if empty:
-                return
-            snap = self.outgoing_snapshot(page)
-            if before is not None:
-                newer = (snap.get("n", 0) > (before or {}).get("n", 0)) or (
-                    snap.get("mid") and snap.get("mid") != (before or {}).get("mid")
-                )
-                if newer:
-                    return
-            page.wait_for_timeout(80)
+            cleared = editor.count() == 1 and not norm(editor.inner_text(timeout=1000))
+            if cleared:
+                if before is not None:
+                    snap = self.outgoing_snapshot(page)
+                    newer = (snap.get("n", 0) > (before or {}).get("n", 0)) or (
+                        snap.get("mid") and snap.get("mid") != (before or {}).get("mid")
+                    )
+                    if newer:
+                        return
+                else:
+                    page.wait_for_timeout(500)
+                    self.check(page, network)
+                    if editor.count() == 1 and not norm(editor.inner_text(timeout=1000)):
+                        return
+            page.wait_for_timeout(100)
         raise RuntimeError("پیام در گفتگو دیده نشد؛ احتمالاً فقط پیش‌نویس مانده است.")
 
-    def submit_composer_text(self, page, editor, send_key, network, *, phone_list=False):
+    def submit_composer_text(self, page, editor, send_key, network):
         before = self.outgoing_snapshot(page)
         last = None
-        tries = 1 if phone_list else 3
-        for attempt in range(tries):
+        for attempt in range(3):
             self.check(page, network)
             try:
-                if attempt and editor.count() != 1:
-                    fallback = page.locator(
-                        ".chat-input .input-message-input[role='textbox']:not(.input-field-input-fake)"
-                    )
-                    if fallback.count() >= 1:
-                        editor = fallback.first
                 how = self.click_composer_send(page, editor, send_key)
-                wait_for = 3.5 if phone_list else min(20, max(10, 8 + len((self.state or {}).get("message") or "") // 200))
-                self.wait_submit(
-                    page, editor, network, timeout=wait_for, before=before, phone_list=phone_list
-                )
+                wait_for = min(20, max(10, 8 + len((self.state or {}).get("message") or "") // 200))
+                self.wait_submit(page, editor, network, timeout=wait_for, before=before)
                 return how
             except Exception as exc:
                 last = exc
-                if attempt < tries - 1 and editor.count() == 1:
+                if attempt < 2 and editor.count() == 1:
                     try:
                         if norm(editor.inner_text(timeout=800)):
-                            page.wait_for_timeout(200)
+                            page.wait_for_timeout(280)
                             continue
                     except Exception:
                         pass

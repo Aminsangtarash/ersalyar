@@ -798,7 +798,7 @@ class Window(QMainWindow):
             action+=" برای هر شماره، مخاطب در ایتا افزوده یا باز می‌شود."
         prompt=f"{fa(len(ids))} نفر انتخاب شده‌اند.\nآیا همه گیرندگان انتظار دریافت این پیام را دارند؟\n{action}\nپیش‌نویس قبلی همان گفت‌وگو پاک می‌شود."
         if QMessageBox.question(self,"بررسی گیرندگان",prompt)!=QMessageBox.Yes:return
-        payload={"preview_token":self.view_cache.get("preview_token"),"ids":ids,"reviewed_recipients":True,"consent_roster_reviewed":imported,"phone_list_acknowledged":phone_list,"message":self.engine.message_for_send(self.message.toPlainText()),"media_type":self.kind(),"media_path":str(self.media_file) if self.kind()!="text" and self.media_file else None}
+        payload={"preview_token":self.view_cache.get("preview_token"),"ids":ids,"reviewed_recipients":True,"consent_roster_reviewed":imported,"phone_list_acknowledged":phone_list,"message":self.message.toPlainText(),"media_type":self.kind(),"media_path":str(self.media_file) if self.kind()!="text" and self.media_file else None}
         try:
             self.engine.prepare(payload)
         except DuplicateRecipientsError as exc:
@@ -814,7 +814,7 @@ class Window(QMainWindow):
                 "اعلان رسمی، تبلیغ و پیام‌های ذخیره‌شده رد می‌شوند. گفتگوهایی که همین پیام را قبلاً گرفته‌اند رد می‌شوند.\n"
                 "ادامه می‌دهید؟")
         if QMessageBox.question(self,"ارسال به همه پیوی‌ها",prompt)!=QMessageBox.Yes:return
-        payload={"reviewed_recipients":True,"message":self.engine.message_for_send(self.message.toPlainText()),"media_type":self.kind(),
+        payload={"reviewed_recipients":True,"message":self.message.toPlainText(),"media_type":self.kind(),
                  "media_path":str(self.media_file) if self.kind()!="text" and self.media_file else None}
         try:
             self.engine.prepare_walk(payload)
