@@ -64,6 +64,7 @@ ADMIN_CHANNEL_ROW = (
     'ul.chatlist[aria-label*="مدیر"] a.chatlist-chat[data-peer-id^="-"], '
     'ul.chatlist[aria-label*="مدیر"] a.chatlist-chat[href^="#-"]'
 )
+CHANNEL_EDIT_SCROLL = ".scrollable.scrollable-y:visible"
 CHAT_LIST = 'ul[aria-label="Chats: شخصی"]:visible'
 ADMIN_CHAT_LIST = (
     'ul.chatlist.virtual-chatlist[aria-label*="Chats: مدیر"]:visible, '
@@ -320,14 +321,17 @@ SUBSCRIBER_PANEL_ROWS_JS = r"""() => {
         const r = el.getBoundingClientRect(), s = getComputedStyle(el);
         return r.width > 4 && r.height > 4 && s.display !== 'none' && s.visibility !== 'hidden';
     };
-    const roots = [...document.querySelectorAll('.sidebar-slider, .sidebar-content, .profile-content')].filter(vis);
-    const root = roots.find(r => r.querySelector('a.chatlist-chat[data-peer-id]')) || document.body;
+    const roots = [...document.querySelectorAll(
+        '.scrollable.scrollable-y, .sidebar-slider, .sidebar-content, .profile-content'
+    )].filter(vis);
+    const root = roots.find(r => r.querySelector('a.chatlist-chat[data-peer-id]'))
+        || roots[roots.length - 1] || document.body;
     const top = root.getBoundingClientRect ? root.getBoundingClientRect().top : 0;
     const seen = new Set();
     const out = [];
     for (const el of root.querySelectorAll('a.chatlist-chat[data-peer-id]')) {
         if (!vis(el)) continue;
-        const id = el.dataset.peerId;
+        const id = el.getAttribute('data-peer-id') || '';
         if (!/^\\d+$/.test(id) || seen.has(id)) continue;
         seen.add(id);
         const name = el.querySelector('.peer-title')?.innerText?.trim() || '';
@@ -1167,67 +1171,96 @@ class Application:
             chats = self._admin_chat_list(page)
             chats.wait_for(state="visible", timeout=60000)
             chats.locator('a.chatlist-chat[data-peer-id^="-"]').first.wait_for(
-                state="attached", timeout=45000
+                state="attached", timeout=15000
             )
             diag = self._admin_list_js(page, "diag")
+            expected = int(diag.get("anchorsNegative") or 0)
             self.log(
                 "تب مدیر · "
                 + str(diag.get("listAria") or diag.get("panelId"))
-                + f" · کانال‌ها: {diag.get('anchorsNegative', 0)}"
+                + f" · کانال‌ها: {expected}"
                 + (f" · تبلیغات بالای لیست: {'بله' if diag.get('promoPresent') else 'خیر'}" if diag else "")
                 + f" · نمونه: {diag.get('sample') or []}"
             )
             chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
             observed = {}
-            stuck_since = None
-            load_grace = 18.0
-            empty_since = None
-            started = time.monotonic()
-            time_limit = 240.0
-            max_steps = 600
-            for step in range(max_steps):
-                self.check(page, network)
-                if time.monotonic() - started > time_limit:
-                    break
-                page.wait_for_timeout(350)
+
+            def absorb_rows(batch):
+                added = 0
+                for row in batch or []:
+                    if row.get("eligible") and row["id"] not in observed:
+                        observed[row["id"]] = row
+                        added += 1
+                return added
+
+            def read_batch():
                 batch = chats.evaluate(ADMIN_LIST_ROWS_JS) or []
                 if not batch:
-                    batch = self._admin_list_js(page, "rows", {"includeHidden": True}) or []
-                if not batch:
                     batch = self._collect_admin_channels_playwright(page)
-                if not batch:
-                    if empty_since is None:
-                        empty_since = time.monotonic()
-                        self.log("فهرست کانال‌ها در حال بارگذاری است…")
-                    if time.monotonic() - empty_since >= load_grace:
-                        if observed:
-                            break
-                        diag = self._admin_list_js(page, "diag")
-                        raise RuntimeError(
-                            "هیچ کانالی در تب مدیر پیدا نشد. "
-                            f"تب انتخاب‌شده={diag.get('tabSelected')}; "
-                            f"لیست={diag.get('listAria')}; "
-                            f"ردیف در ul مدیر={diag.get('anchorsInPanel')}; "
-                            f"شناسه منفی={diag.get('anchorsNegative')}; "
-                            f"نمونه={diag.get('sample')}"
-                        )
-                    page.wait_for_timeout(450)
-                    continue
+                return batch
+
+            absorb_rows(read_batch())
+            if expected > 0 and len(observed) >= expected:
+                self.log(f"همه {len(observed)} کانال از یک‌بار خواندن فهرست آماده شد.")
+            else:
+                stuck_since = None
+                no_new_streak = 0
+                load_grace = 8.0
+                stuck_grace = 2.0
                 empty_since = None
-                for row in batch:
-                    if row.get("eligible"):
-                        observed.setdefault(row["id"], row)
-                offset = chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "advance", "stride": 0.55})
-                moved = offset is not None and offset.get("after", 0) > offset.get("before", 0) + 0.5
-                if not moved:
-                    if stuck_since is None:
-                        stuck_since = time.monotonic()
-                    elif time.monotonic() - stuck_since >= load_grace:
+                started = time.monotonic()
+                time_limit = 90.0
+                max_steps = 120
+                for step in range(max_steps):
+                    self.check(page, network)
+                    if time.monotonic() - started > time_limit:
                         break
-                else:
-                    stuck_since = None
-                if step % 10 == 0:
-                    self.log(f"کانال‌های مدیر: {len(observed)} مورد جمع‌آوری شد.")
+                    batch = read_batch()
+                    if not batch:
+                        if empty_since is None:
+                            empty_since = time.monotonic()
+                            self.log("فهرست کانال‌ها در حال بارگذاری است…")
+                        if time.monotonic() - empty_since >= load_grace:
+                            if observed:
+                                break
+                            diag = self._admin_list_js(page, "diag")
+                            raise RuntimeError(
+                                "هیچ کانالی در تب مدیر پیدا نشد. "
+                                f"تب انتخاب‌شده={diag.get('tabSelected')}; "
+                                f"لیست={diag.get('listAria')}; "
+                                f"ردیف در ul مدیر={diag.get('anchorsInPanel')}; "
+                                f"شناسه منفی={diag.get('anchorsNegative')}; "
+                                f"نمونه={diag.get('sample')}"
+                            )
+                        page.wait_for_timeout(300)
+                        continue
+                    empty_since = None
+                    added = absorb_rows(batch)
+                    offset = chats.evaluate(
+                        CHAT_LIST_SCROLL_JS, arg={"mode": "advance", "stride": 0.55}
+                    )
+                    at_bottom = offset is not None and offset.get("max", 0) <= offset.get("after", 0) + 1
+                    moved = offset is not None and offset.get("after", 0) > offset.get("before", 0) + 0.5
+                    if expected > 0 and len(observed) >= expected:
+                        break
+                    if at_bottom and added == 0:
+                        break
+                    if added == 0 and not moved:
+                        no_new_streak += 1
+                        if no_new_streak >= 2:
+                            break
+                    else:
+                        no_new_streak = 0
+                    if not moved:
+                        if stuck_since is None:
+                            stuck_since = time.monotonic()
+                        elif time.monotonic() - stuck_since >= stuck_grace:
+                            break
+                    else:
+                        stuck_since = None
+                    if step and step % 12 == 0:
+                        self.log(f"کانال‌های مدیر: {len(observed)} مورد جمع‌آوری شد.")
+                    page.wait_for_timeout(180)
             ordered = sorted(observed.values(), key=lambda r: r["pos"])
             if not ordered:
                 diag = self._admin_list_js(page, "diag")
@@ -1754,31 +1787,33 @@ class Application:
         row.first.scroll_into_view_if_needed(timeout=4000)
         row.first.click(timeout=6000)
         page.wait_for_timeout(500)
-        info = page.locator(".chat-info").first
+        sidebar = page.locator(".sidebar-slider:visible, .sidebar-content:visible").last
+        sidebar.wait_for(state="visible", timeout=15000)
+        info = sidebar.locator(".chat-info").first
         info.wait_for(state="visible", timeout=12000)
         info.click(timeout=5000)
         page.wait_for_timeout(450)
-        edit = page.locator('button.btn-icon[aria-label="ویرایش"]')
+        edit = sidebar.locator('button.btn-icon[aria-label="ویرایش"]')
         if edit.count() == 0:
-            edit = page.locator('button.btn-icon [data-icon="edit"]').locator("xpath=ancestor::button[1]")
+            edit = sidebar.locator('button.btn-icon [data-icon="edit"]').locator("xpath=ancestor::button[1]")
         edit.first.wait_for(state="visible", timeout=10000)
-        edit = edit.first
-        edit.click(timeout=5000, force=True)
-        page.wait_for_timeout(400)
-        clicked = self._click_by_text(page, r"مشترکین")
-        if not clicked:
-            subs = page.locator('.row-clickable:has(.row-title:has-text("مشترکین"))')
-            if subs.count() == 0:
-                raise RuntimeError("گزینه «مشترکین» در ویرایش کانال پیدا نشد.")
-            subs.first.click(timeout=5000)
-        page.wait_for_timeout(500)
-        deadline = time.monotonic() + 20
+        self.log("ورود به ویرایش کانال…")
+        edit.first.click(timeout=5000, force=True)
+        page.wait_for_timeout(700)
+        if not self._click_channel_subscribers_entry(page):
+            raise RuntimeError("گزینه «مشترکین» در ویرایش کانال پیدا نشد.")
+        self.log("باز کردن فهرست مشترکین…")
+        page.wait_for_timeout(600)
+        deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             self.check(page, network)
             batch = page.evaluate(SUBSCRIBER_PANEL_ROWS_JS)
             if batch:
+                self.log(f"فهرست مشترکین باز شد ({len(batch)} ردیف دیده شد).")
                 return
-            page.wait_for_timeout(200)
+            if self._click_sidebar_row(page, r"مشترک"):
+                page.wait_for_timeout(400)
+            page.wait_for_timeout(250)
         raise RuntimeError("فهرست مشترکین پس از باز کردن کانال ظاهر نشد.")
 
     def _scroll_subscriber_panel(self, page, options):
@@ -2795,9 +2830,121 @@ class Application:
             while time.monotonic() < deadline and not self.stop_event.is_set() and not page.is_closed():
                 page.wait_for_timeout(250)
 
+    def _channel_edit_scrollable(self, page):
+        panel = page.locator(CHANNEL_EDIT_SCROLL).filter(
+            has=page.locator(".sidebar-left-section-container, label:has-text('نام کانال')")
+        )
+        if panel.count() == 0:
+            panel = page.locator(CHANNEL_EDIT_SCROLL)
+        if panel.count() == 0:
+            raise RuntimeError("فرم ویرایش کانال (scrollable) باز نشد.")
+        return panel.last
+
+    def _click_channel_subscribers_entry(self, page):
+        """Open subscribers list from channel edit (.sidebar-left-section rows)."""
+        try:
+            edit = self._channel_edit_scrollable(page)
+            edit.wait_for(state="visible", timeout=15000)
+        except Exception:
+            edit = page.locator(CHANNEL_EDIT_SCROLL).last
+            edit.wait_for(state="visible", timeout=12000)
+        subs = edit.locator("div.row.row-clickable").filter(
+            has=edit.locator(".row-title .i18n", has_text=re.compile(r"مشترکین", re.I))
+        )
+        if subs.count() == 0:
+            subs = edit.locator('div.row.row-clickable:has([data-icon="newgroup"])')
+        if subs.count() == 0:
+            subs = page.locator("div.row.row-clickable").filter(
+                has_text=re.compile(r"مشترکین", re.I)
+            )
+        if subs.count() >= 1:
+            subs.first.wait_for(state="visible", timeout=12000)
+            subs.first.scroll_into_view_if_needed(timeout=5000)
+            try:
+                subs.first.click(timeout=6000)
+            except Exception:
+                subs.first.click(timeout=6000, force=True)
+            return True
+        return self._click_sidebar_row(page, r"^\\s*مشترکین\\s*$")
+
+    def _click_sidebar_row(self, page, pattern, flags="i"):
+        """Click a settings row (e.g. مشترکین) in the right channel edit sidebar."""
+        clicked = page.evaluate(
+            """(args) => {
+                const re = new RegExp(args.pattern, args.flags || 'i');
+                const vis = (el) => {
+                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                    return r.width > 8 && r.height > 8 && s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                const roots = [...document.querySelectorAll(
+                    '.scrollable.scrollable-y, .sidebar-left-section-container, .sidebar-left-section-content,'
+                    + '.sidebar-slider, .sidebar-content, .profile-content, .profile-sliding, .edit-peer-sidebar'
+                )].filter(vis);
+                const scrollable = roots.filter(r => r.classList && r.classList.contains('scrollable-y'));
+                const root = (scrollable.length ? scrollable[scrollable.length - 1] : null)
+                    || (roots.length ? roots[roots.length - 1] : null);
+                if (!root) return false;
+                const pickText = (row) => {
+                    const i18n = row.querySelector('.row-title .i18n');
+                    if (i18n) return (i18n.innerText || i18n.textContent || '').replace(/\\s+/g, ' ').trim();
+                    const title = row.querySelector('.row-title');
+                    return ((title && (title.innerText || title.textContent)) || row.innerText || '')
+                        .replace(/\\s+/g, ' ').trim();
+                };
+                const fire = (el) => {
+                    if (!vis(el)) return false;
+                    el.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
+                    el.click();
+                    return true;
+                };
+                for (const row of root.querySelectorAll('.row-clickable, .row.row-clickable, div.row.rp')) {
+                    const text = pickText(row);
+                    if (!text || text.length > 160) continue;
+                    if (re.test(text) && fire(row)) return true;
+                }
+                for (const title of root.querySelectorAll('.row-title')) {
+                    const text = (title.innerText || title.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (!text || text.length > 80 || !re.test(text)) continue;
+                    const row = title.closest('.row-clickable, .row.row-clickable, div.row.rp');
+                    if (row && fire(row)) return true;
+                }
+                return false;
+            }""",
+            {"pattern": pattern, "flags": flags},
+        )
+        if clicked:
+            return True
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            page.wait_for_timeout(280)
+            if page.evaluate(
+                """(args) => {
+                    const re = new RegExp(args.pattern, args.flags || 'i');
+                    const vis = (el) => {
+                        const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                        return r.width > 8 && r.height > 8 && s.display !== 'none';
+                    };
+                    const roots = [...document.querySelectorAll(
+                        '.scrollable.scrollable-y, .sidebar-left-section-content, .sidebar-slider, .sidebar-content'
+                    )].filter(vis);
+                    const root = roots.length ? roots[roots.length - 1] : null;
+                    if (!root) return false;
+                    for (const row of root.querySelectorAll('.row.row-clickable, .row-clickable')) {
+                        const i18n = row.querySelector('.row-title .i18n');
+                        const text = ((i18n && i18n.innerText) || row.querySelector('.row-title')?.innerText || '')
+                            .replace(/\\s+/g, ' ').trim();
+                        if (text && re.test(text) && vis(row)) { row.scrollIntoView({block: 'center'}); row.click(); return true; }
+                    }
+                    return false;
+                }""",
+                {"pattern": pattern, "flags": flags},
+            ):
+                return True
+        return False
+
     def _click_by_text(self, page, pattern, *, scope=None, flags="i"):
         return page.evaluate(
-            """([args]) => {
+            """(args) => {
                 const re = new RegExp(args.pattern, args.flags || 'i');
                 const root = args.scope ? document.querySelector(args.scope) : document.body;
                 if (!root) return false;

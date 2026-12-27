@@ -419,13 +419,10 @@ class Window(QMainWindow):
         channel_row=QHBoxLayout();channel_row.setSpacing(8)
         self.admin_channels_btn=button("دریافت کانال‌های مدیر")
         self.admin_channels_btn.clicked.connect(self.request_admin_channels)
-        self.send_channel_subscribers_btn=button("ارسال به همه مشترکین کانال‌های انتخاب‌شده","primary")
-        self.send_channel_subscribers_btn.clicked.connect(self.send_channel_subscribers)
-        channel_row.addWidget(self.admin_channels_btn)
-        channel_row.addWidget(self.send_channel_subscribers_btn,1)
+        channel_row.addWidget(self.admin_channels_btn, 1)
         rl.addLayout(channel_row)
         self.channel_hint=label(
-            "تب «مدیر» ایتا: کانال‌ها را انتخاب کنید، سپس بدون فهرست مشترک، پیام به همه مشترکین هر کانال ارسال می‌شود. مسدودی و شاخص لغو (مثلاً ۱۲) رعایت می‌شود.",
+            "تب «مدیر» ایتا: کانال‌ها را تیک بزنید، پیام را بنویسید و همان «شروع ارسال» را بزنید. مسدودی و شاخص لغو (مثلاً ۱۲) رعایت می‌شود.",
             "sectionHint",
             True,
         )
@@ -713,42 +710,6 @@ class Window(QMainWindow):
         self.render_preview([])
         self.perform(lambda: self.engine.begin("دریافت کانال‌های مدیر", self.engine.discover_admin_channels))
 
-    def send_channel_subscribers(self):
-        if not self.license_allows_operations():
-            self.fail("برای ارسال، لایسنس را بررسی کنید.")
-            return
-        if self.view_cache.get("preview_source") != "admin_channels":
-            self.fail("ابتدا «دریافت کانال‌های مدیر» را بزنید و کانال‌ها را انتخاب کنید.")
-            return
-        ids = self.selected_ids()
-        if not ids:
-            self.fail("حداقل یک کانال را انتخاب کنید.")
-            return
-        has_content = bool(self.media_file) if self.kind() != "text" else bool(self.message.toPlainText().strip())
-        if not has_content:
-            self.fail("ابتدا متن یا رسانه پیام را مشخص کنید.")
-            return
-        prompt = (
-            f"{fa(len(ids))} کانال انتخاب شده است.\n"
-            "برنامه برای هر کانال همه مشترکین را (با اسکرول) یکی‌یکی باز می‌کند و پیام را ارسال می‌کند.\n"
-            "کسانی که در لیست مسدودی برنامه هستند یا آخرین پیامشان شاخص لغو است، رد می‌شوند.\nادامه می‌دهید؟"
-        )
-        if QMessageBox.question(self, "ارسال به مشترکین کانال", prompt) != QMessageBox.Yes:
-            return
-        payload = {
-            "preview_token": self.view_cache.get("preview_token"),
-            "channel_ids": ids,
-            "reviewed_recipients": True,
-            "message": self.message.toPlainText(),
-            "media_type": self.kind(),
-            "media_path": str(self.media_file) if self.kind() != "text" and self.media_file else None,
-        }
-        try:
-            self.engine.prepare_channel_subscribers(payload)
-        except Exception as exc:
-            self.fail(exc)
-        self.refresh()
-
     def change_preview_page(self,delta):
         n=self.view_cache.get("preview_pages",1)
         self.preview_page=max(0,min(self.preview_page+delta,n-1));self.refresh()
@@ -862,6 +823,29 @@ class Window(QMainWindow):
         if not ids:return
         imported=self.view_cache.get("preview_source")=="consent_csv"
         phone_list=self.view_cache.get("preview_source")=="phone_list"
+        admin_channels=self.view_cache.get("preview_source")=="admin_channels"
+        if admin_channels:
+            prompt=(
+                f"{fa(len(ids))} کانال انتخاب شده است.\n"
+                "برنامه برای هر کانال همه مشترکین را (با اسکرول) یکی‌یکی باز می‌کند و پیام را ارسال می‌کند.\n"
+                "کسانی که در لیست مسدودی برنامه هستند یا آخرین پیامشان شاخص لغو است، رد می‌شوند.\nادامه می‌دهید؟"
+            )
+            if QMessageBox.question(self,"شروع ارسال به مشترکین کانال",prompt)!=QMessageBox.Yes:
+                return
+            payload={
+                "preview_token":self.view_cache.get("preview_token"),
+                "channel_ids":ids,
+                "reviewed_recipients":True,
+                "message":self.message.toPlainText(),
+                "media_type":self.kind(),
+                "media_path":str(self.media_file) if self.kind()!="text" and self.media_file else None,
+            }
+            try:
+                self.engine.prepare_channel_subscribers(payload)
+            except Exception as exc:
+                self.fail(exc)
+            self.refresh()
+            return
         if phone_list and not self.confirm_phone_list_disclaimer("شروع ارسال لیست شماره"):
             return
         action="پیام برای هر مخاطب به‌صورت خودکار در ایتا ارسال می‌شود."
@@ -1083,8 +1067,8 @@ class Window(QMainWindow):
         channel_active=(state.get("source")=="channel_subscribers")
         self.selection_count.setText(f"{fa(sel)} انتخاب شده از {fa(v.get('preview_total',0))} ردیف")
         if admin_channels:
-            self.source_hint.setText("کانال‌های تب مدیر · کانال‌ها را تیک بزنید و «ارسال به همه مشترکین» را بزنید.")
-            self.review_note.setText("لیست مشترک در برنامه نمایش داده نمی‌شود؛ مسدودی و شاخص لغو هنگام ارسال اعمال می‌شود.")
+            self.source_hint.setText("کانال‌های تب مدیر · کانال‌های موردنظر را تیک بزنید.")
+            self.review_note.setText("متن پیام را بنویسید و «شروع ارسال» را بزنید. لیست مشترکین در برنامه نیست؛ مسدودی و شاخص لغو هنگام ارسال اعمال می‌شود.")
         elif channel_active:
             self.source_hint.setText("ارسال به مشترکین کانال در جریان یا گزارش‌شده است.")
             self.review_note.setText("جزئیات هر مشترک در گزارش وضعیت پایین نمایش داده می‌شود.")
@@ -1106,16 +1090,15 @@ class Window(QMainWindow):
         has_queue = walking or bool(summary.get("pending", 0)) or bool(summary.get("unknown", 0))
         show_resume = paused and has_queue and not unresolved
         show_cancel = paused and has_queue and not summary.get("sending", 0)
-        self.send_btn.setEnabled(licensed and not busy and not active and bool(v.get("preview_token")) and has_content and sel>=1 and (imported or phone_list or sel<=MAX_RECIPIENTS) and not admin_channels)
+        self.send_btn.setEnabled(
+            licensed and not busy and not active and bool(v.get("preview_token")) and has_content and sel >= 1
+            and (admin_channels or imported or phone_list or sel <= MAX_RECIPIENTS)
+        )
         self.phone_import_btn.setEnabled(licensed and not busy)
         self.phone_sample_btn.setEnabled(not busy)
         if hasattr(self, "admin_channels_btn"):
             self.admin_channels_btn.setEnabled(licensed and not busy and not active)
-        if hasattr(self, "send_channel_subscribers_btn"):
-            self.send_channel_subscribers_btn.setEnabled(
-                licensed and not busy and not active and has_content and admin_channels and bool(v.get("preview_token")) and sel >= 1
-            )
-        self.send_all_btn.setEnabled(licensed and not busy and not active and has_content)
+        self.send_all_btn.setEnabled(licensed and not busy and not active and has_content and not admin_channels)
         self.login_btn.setEnabled(
             licensed
             or (
