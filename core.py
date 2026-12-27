@@ -34,6 +34,9 @@ MEDIA_EXTENSIONS = {"image": {".png", ".jpg", ".jpeg", ".webp"}, "video": {".mp4
 MEDIA_LABELS = {"image": "تصویر", "video": "ویدیو", "audio": "فایل صوتی"}
 DEFAULT_OPT_OUT_TOKEN = "12"
 OPT_OUT_FOOTER_PREFIX = "برای لغو "
+# Same line: Eitaa's contenteditable insertText drops "\n", then short-message
+# verify refuses the draft and never clicks send.
+OPT_OUT_FOOTER_JOIN = "  "
 
 
 def opt_out_footer_suffix(token: str) -> str:
@@ -46,10 +49,9 @@ def compose_message_with_opt_out(body: str, token: str, append_footer: bool) -> 
     if not append_footer:
         return body
     suffix = opt_out_footer_suffix(token)
-    inline = f"\n\n{suffix}"
-    if suffix in body or inline.strip() in body:
+    if suffix in body:
         return body
-    return f"{body}{inline}" if body else suffix
+    return f"{body}{OPT_OUT_FOOTER_JOIN}{suffix}" if body else suffix
 
 
 PERSONAL_FILTER_ID = "10"
@@ -2484,17 +2486,17 @@ class Application:
         )
 
     def _editor_text_matches(self, actual_raw, desired_raw):
-        actual = norm(actual_raw)
-        desired = norm(desired_raw)
+        actual = digits_to_ascii(norm(actual_raw))
+        desired = digits_to_ascii(norm(desired_raw))
         if not desired:
             return not actual
         if actual == desired:
             return True
-        if len(desired) < 120:
-            return False
         collapse = lambda s: re.sub(r"\s+", " ", s).strip()
         if collapse(actual) == collapse(desired):
             return True
+        if len(desired) < 120:
+            return False
         return len(actual) >= int(len(desired) * 0.88) and actual[:160] == desired[:160]
 
     def write_editor(self, page, editor, value, network):

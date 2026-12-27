@@ -34,6 +34,7 @@ from core import (
     MAX_MEDIA,
     MEDIA_LABELS,
     media_info,
+    OPT_OUT_FOOTER_JOIN,
     opt_out_footer_suffix,
     read_json,
     DuplicateRecipientsError,
@@ -724,7 +725,7 @@ class Window(QMainWindow):
             self.message.blockSignals(True);self.message.setPlainText(text[:4000]);self.message.blockSignals(False);text=text[:4000]
         extra=0
         if hasattr(self,"opt_out_footer_cb") and self.opt_out_footer_cb.isChecked():
-            extra=len("\n\n"+opt_out_footer_suffix(self.engine.effective_opt_out_token()))
+            extra=len(OPT_OUT_FOOTER_JOIN+opt_out_footer_suffix(self.engine.effective_opt_out_token()))
         total=len(text)+extra
         suffix=f" (+{fa(extra)} متن لغو)" if extra else ""
         warn=" — بیش از حد!" if total>4000 else ""
