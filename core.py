@@ -787,6 +787,35 @@ def row_last_msg_in_date_range(
     )
 
 
+def classify_row_date_for_range(
+    row: dict,
+    start_date: date | None,
+    end_date: date | None,
+    ref: date | None = None,
+) -> str:
+    """in_range | too_new | too_old | unknown — list is newest-first, older when scrolling down."""
+    ref = ref or datetime.now().astimezone().date()
+    if row_last_msg_in_date_range(row, start_date, end_date, ref):
+        return "in_range"
+    list_label = row.get("rowTime") or ""
+    compact = digits_to_ascii(norm(list_label))
+    is_time_only = bool(re.fullmatch(r"\d{1,2}:\d{2}", compact))
+    msg_day = infer_last_msg_date_from_list_label(list_label, ref)
+    if is_time_only:
+        if end_date is not None and ref > end_date:
+            return "too_new"
+        if start_date is not None and ref < start_date:
+            return "too_old"
+        return "unknown"
+    if msg_day is None:
+        return "unknown"
+    if end_date is not None and msg_day > end_date:
+        return "too_new"
+    if start_date is not None and msg_day < start_date:
+        return "too_old"
+    return "unknown"
+
+
 def format_date_range_filter(start_date: date | None, end_date: date | None) -> str:
     if start_date is not None and end_date is not None:
         return f"از {format_jalali_date(start_date)} تا {format_jalali_date(end_date)}"
@@ -1477,6 +1506,97 @@ class Application:
             break
         return collected, chats
 
+    def _date_range_msg_day_in_chat(self, page, network, chats, person: dict) -> date | None:
+        try:
+            chat = self.resolve_chat_row(page, network, chats, person, search_name=None)
+            chat.first.click(timeout=8000)
+        except RuntimeError as exc:
+            if DELETED_PEER_RE.search(str(exc)) or "حذف" in str(exc) or "قابل ارسال" in str(exc):
+                return None
+            try:
+                self.locate_via_search(page, person["id"], person["name"], network)
+            except Exception:
+                return None
+        except Exception:
+            try:
+                self.locate_via_search(page, person["id"], person["name"], network)
+            except Exception:
+                return None
+        page.wait_for_timeout(320)
+        if self._peer_send_block_reason(page, person["id"]):
+            return None
+        return self.last_message_local_date(page)
+
+    def _match_personal_chats_for_date_range(
+        self,
+        page,
+        network,
+        collected: dict,
+        start_date: date | None,
+        end_date: date | None,
+    ) -> tuple[list[dict], int]:
+        """Chats whose last message is in the filter (opens chat when list has no date)."""
+        matched: list[dict] = []
+        verify_queue: list[tuple[str, dict]] = []
+        today_ref = datetime.now().astimezone().date()
+        for pid, row in collected.items():
+            list_label = row.get("rowTime") or ""
+            msg_day = infer_last_msg_date_from_list_label(list_label, today_ref)
+            if msg_day is None:
+                verify_queue.append((pid, row))
+                continue
+            if msg_day_matches_date_filter(
+                msg_day, list_label, start_date=start_date, end_date=end_date, ref=today_ref
+            ):
+                matched.append(
+                    {
+                        "id": pid,
+                        "name": row.get("name") or pid,
+                        "rank": len(matched) + 1,
+                        "last_msg_date": msg_day.isoformat(),
+                        "last_msg_jalali": format_jalali_date(msg_day),
+                        "list_time": list_label,
+                    }
+                )
+        self.log(
+            f"از روی تاریخ لیست پیوی: {len(matched)} گفتگو در بازه "
+            f"({len(collected) - len(verify_queue)} تاریخ از لیست خوانده شد)."
+        )
+        skipped_no_ts = 0
+        if verify_queue:
+            self.log(f"{len(verify_queue)} گفتگو تاریخ لیست نداشت؛ بررسی داخل چت…")
+            for checked, (pid, row) in enumerate(verify_queue, start=1):
+                self.check(page, network)
+                person = {"id": pid, "name": row.get("name") or pid}
+                chats = self.ensure_personal_tab(page, network, wait_list=False)
+                msg_day = self._date_range_msg_day_in_chat(page, network, chats, person)
+                if msg_day is None:
+                    skipped_no_ts += 1
+                    continue
+                if msg_day_matches_date_filter(
+                    msg_day,
+                    row.get("rowTime") or "",
+                    start_date=start_date,
+                    end_date=end_date,
+                    ref=today_ref,
+                ):
+                    matched.append(
+                        {
+                            "id": pid,
+                            "name": person["name"],
+                            "rank": len(matched) + 1,
+                            "last_msg_date": msg_day.isoformat(),
+                            "last_msg_jalali": format_jalali_date(msg_day),
+                            "list_time": row.get("rowTime") or "",
+                        }
+                    )
+                if checked % 20 == 0:
+                    self.log(
+                        f"بررسی داخل چت: {checked}/{len(verify_queue)} · "
+                        f"{len(matched)} در بازه"
+                    )
+        return matched, skipped_no_ts
+
     def discover_date_range(self, start_date: date | None, end_date: date | None):
         if start_date is not None and not isinstance(start_date, date):
             raise ValueError("تاریخ شروع نامعتبر است.")
@@ -1499,89 +1619,9 @@ class Application:
                 f"فهرست شخصی: {len(collected)} گفتگو. "
                 f"بررسی تاریخ آخرین پیام برای بازه {range_label}…"
             )
-            matched = []
-            verify_queue = []
-            today_ref = datetime.now().astimezone().date()
-            for pid, row in collected.items():
-                list_label = row.get("rowTime") or ""
-                msg_day = infer_last_msg_date_from_list_label(list_label, today_ref)
-                if msg_day is None:
-                    verify_queue.append((pid, row))
-                    continue
-                if msg_day_matches_date_filter(
-                    msg_day, list_label, start_date=start_date, end_date=end_date, ref=today_ref
-                ):
-                    matched.append(
-                        {
-                            "id": pid,
-                            "name": row.get("name") or pid,
-                            "rank": len(matched) + 1,
-                            "last_msg_date": msg_day.isoformat(),
-                            "last_msg_jalali": format_jalali_date(msg_day),
-                            "list_time": list_label,
-                        }
-                    )
-            self.log(
-                f"از روی تاریخ لیست پیوی: {len(matched)} گفتگو در بازه "
-                f"({len(collected) - len(verify_queue)} تاریخ خوانده شد)."
+            matched, skipped_no_ts = self._match_personal_chats_for_date_range(
+                page, network, collected, start_date, end_date
             )
-            skipped_no_ts = 0
-            if verify_queue:
-                self.log(
-                    f"{len(verify_queue)} گفتگو تاریخ لیست نداشت؛ بررسی داخل چت…"
-                )
-                for checked, (pid, row) in enumerate(verify_queue, start=1):
-                    self.check(page, network)
-                    person = {"id": pid, "name": row.get("name") or pid}
-                    chats = self.ensure_personal_tab(page, network, wait_list=False)
-                    try:
-                        chat = self.resolve_chat_row(page, network, chats, person, search_name=None)
-                        chat.first.click(timeout=8000)
-                    except RuntimeError as exc:
-                        if DELETED_PEER_RE.search(str(exc)) or "حذف" in str(exc) or "قابل ارسال" in str(exc):
-                            skipped_no_ts += 1
-                            continue
-                        try:
-                            self.locate_via_search(page, pid, person["name"], network)
-                        except Exception:
-                            skipped_no_ts += 1
-                            continue
-                    except Exception:
-                        try:
-                            self.locate_via_search(page, pid, person["name"], network)
-                        except Exception:
-                            skipped_no_ts += 1
-                            continue
-                    page.wait_for_timeout(320)
-                    if self._peer_send_block_reason(page, pid):
-                        skipped_no_ts += 1
-                        continue
-                    msg_day = self.last_message_local_date(page)
-                    if msg_day is None:
-                        skipped_no_ts += 1
-                        continue
-                    if msg_day_matches_date_filter(
-                        msg_day,
-                        row.get("rowTime") or "",
-                        start_date=start_date,
-                        end_date=end_date,
-                        ref=today_ref,
-                    ):
-                        matched.append(
-                            {
-                                "id": pid,
-                                "name": person["name"],
-                                "rank": len(matched) + 1,
-                                "last_msg_date": msg_day.isoformat(),
-                                "last_msg_jalali": format_jalali_date(msg_day),
-                                "list_time": row.get("rowTime") or "",
-                            }
-                        )
-                    if checked % 20 == 0:
-                        self.log(
-                            f"بررسی داخل چت: {checked}/{len(verify_queue)} · "
-                            f"{len(matched)} در بازه"
-                        )
             if not matched:
                 note = ""
                 if skipped_no_ts:
@@ -3672,34 +3712,71 @@ class Application:
             skip = {r["id"] for r in self.state["recipients"] if r["status"] in ("submitted", "cancelled")}
             skip.update(pid for pid, st in history.items() if st in ("submitted", "uncertain"))
             skip.update(self.blocked_ids())
-            out_of_range = set()
-            if skip:
-                self.log(f"طبق سابقه و مسدودی، {len(skip)} گفتگو رد می‌شود.")
+            history_skip = len(skip)
+            if history_skip:
+                self.log(f"طبق سابقه و مسدودی، {history_skip} گفتگو رد می‌شود.")
+            range_label = format_date_range_filter(start_d, end_d)
+            self.log(
+                f"پیمایش فهرست از سمت «تا» به «از»: {range_label} "
+                f"(جدید در بالا → قدیمی‌تر با اسکرول پایین)."
+            )
             chats = self.ensure_personal_tab(page, network)
             chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
+            page.wait_for_timeout(400)
+            today_ref = datetime.now().astimezone().date()
+            passed_new = set()
             idle_since = None
             restarted = False
             sent_here = 0
-            today_ref = datetime.now().astimezone().date()
+            in_range_zone = False
+            stop_reason = None
+
+            def rows_top_to_old(batch):
+                return sorted(
+                    [r for r in batch if r.get("eligible")],
+                    key=lambda r: r.get("pos", 0),
+                )
 
             def pick_next(batch):
-                for row in batch:
-                    if not row.get("eligible") or row["id"] in skip:
+                """Return (row|None, action) action: send | verify | scroll | stop."""
+                verify_row = None
+                saw_too_old = False
+                for row in rows_top_to_old(batch):
+                    pid = row["id"]
+                    if pid in skip or pid in passed_new:
                         continue
-                    if row_last_msg_in_date_range(row, start_d, end_d, today_ref):
-                        return row
-                    out_of_range.add(row["id"])
-                return None
+                    kind = classify_row_date_for_range(row, start_d, end_d, today_ref)
+                    if kind == "too_new":
+                        passed_new.add(pid)
+                        continue
+                    if kind == "too_old":
+                        saw_too_old = True
+                        passed_new.add(pid)
+                        continue
+                    if kind == "in_range":
+                        return row, "send"
+                    if verify_row is None:
+                        verify_row = row
+                if saw_too_old and in_range_zone:
+                    return None, "stop"
+                if verify_row is not None:
+                    return verify_row, "verify"
+                return None, "scroll"
 
-            while True:
+            while stop_reason is None:
                 self.check(page, network)
                 chats = self.ensure_personal_tab(page, network, wait_list=False)
                 batch = chats.evaluate(LIST_ROWS_JS) or []
-                skip.update(out_of_range)
-                nxt = pick_next(batch)
-                if nxt:
-                    idle_since = None
-                    restarted = False
+                nxt, step = pick_next(batch)
+                if step == "stop":
+                    stop_reason = "start"
+                    self.log("به تاریخ «از» (قدیمی‌تر از بازه) رسیدیم؛ پایان ارسال بازه.")
+                    break
+                if nxt and step in ("send", "verify"):
+                    if step == "send" and not in_range_zone:
+                        in_range_zone = True
+                        when = nxt.get("rowTime") or ""
+                        self.log(f"اولین گفتگو در محدودهٔ بازه (زمان فهرست: {when})؛ شروع ارسال…")
                     person = {
                         "id": nxt["id"],
                         "name": nxt["name"],
@@ -3707,6 +3784,36 @@ class Application:
                         "status": "pending",
                         "error": None,
                     }
+                    if step == "verify":
+                        msg_day = self._date_range_msg_day_in_chat(page, network, chats, person)
+                        chats = self.ensure_personal_tab(page, network, wait_list=False)
+                        if msg_day is None:
+                            passed_new.add(person["id"])
+                            continue
+                        if start_d is not None and msg_day < start_d:
+                            if in_range_zone:
+                                stop_reason = "start"
+                                self.log("به تاریخ «از» رسیدیم (بررسی داخل چت)؛ پایان بازه.")
+                                break
+                            passed_new.add(person["id"])
+                            continue
+                        if end_d is not None and msg_day > end_d:
+                            passed_new.add(person["id"])
+                            continue
+                        if not msg_day_matches_date_filter(
+                            msg_day,
+                            nxt.get("rowTime") or "",
+                            start_date=start_d,
+                            end_date=end_d,
+                            ref=today_ref,
+                        ):
+                            passed_new.add(person["id"])
+                            continue
+                        if not in_range_zone:
+                            in_range_zone = True
+                            self.log(
+                                f"اولین گفتگو در بازه ({format_jalali_date(msg_day)})؛ شروع ارسال…"
+                            )
                     with self.mutex:
                         existing = next(
                             (r for r in self.state["recipients"] if r["id"] == person["id"]), None
@@ -3720,11 +3827,17 @@ class Application:
                             self.state["recipients"].append(person)
                             self.save()
                     try:
-                        chat = self.resolve_chat_row(page, network, chats, person, search_name=None)
-                        self.log(f"ارسال به {person['name']} (تاریخ لیست: {nxt.get('rowTime', '')})…")
+                        chat = self.resolve_chat_row(
+                            page, network, chats, person, search_name=None
+                        )
+                        self.log(
+                            f"ارسال به {person['name']} "
+                            f"(فهرست: {nxt.get('rowTime', '')})…"
+                        )
                         self.deliver_open_chat(page, network, person, send_key, chat, chats=chats)
                         skip.add(person["id"])
                         sent_here += 1
+                        in_range_zone = True
                         with self.mutex:
                             self.walk_report_text()
                             self.save()
@@ -3735,7 +3848,8 @@ class Application:
                         self._record_skip(person, exc)
                         skip.add(person["id"])
                         chats = self.ensure_personal_tab(page, network, wait_list=False)
-                        continue
+                    idle_since = None
+                    restarted = False
                     page.wait_for_timeout(180)
                     continue
                 offset = chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "advance", "stride": 0.55})
@@ -3746,25 +3860,37 @@ class Application:
                     continue
                 if idle_since is None:
                     idle_since = time.monotonic()
-                    self.log("انتهای بخش فعلی فهرست؛ منتظر ردیف تازه یا پایان…")
+                    if in_range_zone:
+                        self.log("انتهای بخش فعلی فهرست؛ منتظر ردیف تازه یا پایان…")
+                    else:
+                        self.log("اسکرول برای رسیدن به اولین گفتگو در محدودهٔ «تا»…")
                 if time.monotonic() - idle_since < 8:
                     page.wait_for_timeout(500)
                     continue
                 if not restarted:
                     restarted = True
                     idle_since = None
-                    out_of_range.clear()
-                    self.log("یک‌بار از بالای فهرست دوباره اسکن می‌شود…")
+                    self.log("یک‌بار از بالای فهرست دوباره اسکن می‌شود (از سمت «تا»)…")
                     chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
                     page.wait_for_timeout(400)
                     continue
+                if not in_range_zone:
+                    stop_reason = "empty"
                 break
             with self.mutex:
                 self.state["paused"] = False
                 self.state["pause_reason"] = None
                 summary = self.walk_report_text()
                 self.save()
-            self.log(f"ارسال بازه تاریخ تمام شد. {sent_here} پیام ارسال شد؛ خارج بازه: {len(out_of_range)}.")
+            if sent_here == 0:
+                if stop_reason == "empty":
+                    self.log(f"در فهرست، گفتگویی در بازه {range_label} پیدا نشد.")
+                elif history_skip:
+                    self.log(
+                        "هیچ ارسال جدیدی انجام نشد؛ گیرندگان بازه قبلاً با همین متن ارسال شده‌اند "
+                        "یا مسدودند."
+                    )
+            self.log(f"ارسال بازه تاریخ تمام شد. {sent_here} پیام ارسال شد.")
             self.log(summary)
             self._log_skip_summary()
 
