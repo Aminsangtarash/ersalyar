@@ -407,7 +407,23 @@ class Window(QMainWindow):
             license_client=self.license,
             on_license_bound=self._on_license_bound,
             license_token_provider=self._license_token_provider,
+            on_login_finished=self._on_login_finished,
         )
+
+    def _on_login_finished(self, bind_ok: bool, err: BaseException | None, session_saved: bool = False):
+        if bind_ok:
+            self._fail_login_onboard("")
+        elif err is not None:
+            self._fail_login_onboard(err)
+        elif session_saved:
+            self._fail_login_onboard(
+                "نشست مرورگر ذخیره شد ولی اتصال لایسنس کامل نشد؛ دوباره «ورود به حساب» را بزنید."
+            )
+        self.rebuild_engine()
+        if session_saved and not bind_ok:
+            with self.engine.mutex:
+                self.engine.login_ready = True
+        self.run_license_validate()
 
     def _active_account_row(self) -> dict:
         return self.store.row(self.active_account_id)
@@ -1536,8 +1552,6 @@ class Window(QMainWindow):
                 allow_pending_bind=True,
             )
         )
-        self.rebuild_engine()
-        self.run_license_validate()
     def inspect_account(self):
         self.perform(lambda:self.engine.begin("مشاهده حساب",self.engine.inspect_account))
     def range_changed(self):
@@ -2226,10 +2240,14 @@ class Window(QMainWindow):
             and mode_send
         )
         self.send_all_btn.setEnabled(licensed and not busy and not active and has_content and mode == "send_all")
+        date_range_send_blocked = busy or unresolved or (paused and has_queue)
+        if state.get("source") not in ("walk_personal", "walk_date_range") and summary.get(
+            "pending", 0
+        ):
+            date_range_send_blocked = True
         self.send_date_range_all_btn.setEnabled(
             licensed
-            and not busy
-            and not active
+            and not date_range_send_blocked
             and has_content
             and mode == "by_date"
             and by_date_ok

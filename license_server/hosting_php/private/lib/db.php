@@ -31,11 +31,42 @@ function db_init(PDO $pdo): void
             id TEXT PRIMARY KEY,
             install_id TEXT NOT NULL,
             status TEXT NOT NULL,
-            bound_eitaa_subject TEXT UNIQUE,
+            bound_eitaa_subject TEXT,
             created_at TEXT NOT NULL,
             bound_at TEXT,
             updated_at TEXT NOT NULL
-        );'
+        );
+        CREATE INDEX IF NOT EXISTS idx_licenses_install ON licenses(install_id);
+        CREATE INDEX IF NOT EXISTS idx_licenses_subject ON licenses(bound_eitaa_subject);'
+    );
+    db_migrate_allow_multi_subject($pdo);
+}
+
+function db_migrate_allow_multi_subject(PDO $pdo): void
+{
+    $row = $pdo->query(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='licenses'"
+    )->fetch(PDO::FETCH_ASSOC);
+    $ddl = strtoupper((string) ($row['sql'] ?? ''));
+    if (strpos($ddl, 'BOUND_EITAA_SUBJECT TEXT UNIQUE') === false) {
+        return;
+    }
+    $pdo->exec(
+        'CREATE TABLE licenses_multi_subject (
+            id TEXT PRIMARY KEY,
+            install_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            bound_eitaa_subject TEXT,
+            created_at TEXT NOT NULL,
+            bound_at TEXT,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO licenses_multi_subject
+            SELECT id, install_id, status, bound_eitaa_subject, created_at, bound_at, updated_at FROM licenses;
+        DROP TABLE licenses;
+        ALTER TABLE licenses_multi_subject RENAME TO licenses;
+        CREATE INDEX IF NOT EXISTS idx_licenses_install ON licenses(install_id);
+        CREATE INDEX IF NOT EXISTS idx_licenses_subject ON licenses(bound_eitaa_subject);'
     );
 }
 

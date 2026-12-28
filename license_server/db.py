@@ -46,7 +46,7 @@ class Database:
                     id TEXT PRIMARY KEY,
                     install_id TEXT NOT NULL,
                     status TEXT NOT NULL,
-                    bound_eitaa_subject TEXT UNIQUE,
+                    bound_eitaa_subject TEXT,
                     created_at TEXT NOT NULL,
                     bound_at TEXT,
                     updated_at TEXT NOT NULL
@@ -58,9 +58,42 @@ class Database:
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_licenses_install ON licenses(install_id);
+                CREATE INDEX IF NOT EXISTS idx_licenses_subject ON licenses(bound_eitaa_subject);
                 """
             )
+            self._migrate_licenses_allow_multi_subject(conn)
             conn.commit()
+
+    def _migrate_licenses_allow_multi_subject(self, conn) -> None:
+        """Allow several active licenses bound to the same Eitaa account id."""
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='licenses'"
+        ).fetchone()
+        ddl = (row["sql"] if row else "") or ""
+        if "bound_eitaa_subject TEXT UNIQUE" not in ddl.upper().replace("\n", " "):
+            return
+        conn.executescript(
+            """
+            BEGIN;
+            CREATE TABLE licenses_multi_subject (
+                id TEXT PRIMARY KEY,
+                install_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                bound_eitaa_subject TEXT,
+                created_at TEXT NOT NULL,
+                bound_at TEXT,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO licenses_multi_subject
+                SELECT id, install_id, status, bound_eitaa_subject, created_at, bound_at, updated_at
+                FROM licenses;
+            DROP TABLE licenses;
+            ALTER TABLE licenses_multi_subject RENAME TO licenses;
+            CREATE INDEX IF NOT EXISTS idx_licenses_install ON licenses(install_id);
+            CREATE INDEX IF NOT EXISTS idx_licenses_subject ON licenses(bound_eitaa_subject);
+            COMMIT;
+            """
+        )
 
     @contextmanager
     def transaction(self):
@@ -170,12 +203,6 @@ class Database:
             return "active"
         if lic["status"] == "active" and lic["bound_eitaa_subject"] != subject:
             return "identity_mismatch"
-        other = conn.execute(
-            "SELECT id FROM licenses WHERE bound_eitaa_subject = ? AND status = 'active' AND id != ?",
-            (subject, license_id),
-        ).fetchone()
-        if other is not None:
-            return "subject_taken"
         now = _utcnow()
         conn.execute(
             """

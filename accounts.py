@@ -197,7 +197,14 @@ class AccountStore:
         row["send_key"] = key
         self.save()
 
-    def engine(self, account_id=None, license_client=None, on_license_bound=None, license_token_provider=None):
+    def engine(
+        self,
+        account_id=None,
+        license_client=None,
+        on_license_bound=None,
+        license_token_provider=None,
+        on_login_finished=None,
+    ):
         account_id = account_id or self.current
         row = self.row(account_id)
         data, profile = self.paths(account_id)
@@ -211,5 +218,6 @@ class AccountStore:
             license_client=license_client,
             on_license_bound=on_license_bound,
             license_token_provider=license_token_provider,
+            on_login_finished=on_login_finished,
         )
         return app

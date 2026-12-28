@@ -185,11 +185,6 @@ function bind_license(PDO $pdo, string $licenseId, string $installId, string $su
     if ($lic['status'] === 'active') {
         return $lic['bound_eitaa_subject'] === $subject ? 'active' : 'identity_mismatch';
     }
-    $other = $pdo->prepare('SELECT id FROM licenses WHERE bound_eitaa_subject = ? AND status = "active" AND id != ?');
-    $other->execute([$subject, $licenseId]);
-    if ($other->fetch()) {
-        return 'subject_taken';
-    }
     $now = utc_now();
     $upd = $pdo->prepare(
         'UPDATE licenses SET status = "active", bound_eitaa_subject = ?, bound_at = ?, updated_at = ?
