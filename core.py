@@ -14,7 +14,7 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 APP = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "EitaaSender" / "data"
@@ -27,6 +27,12 @@ MAX_RANGE_END = 1000
 MAX_RANGE_SIZE = MAX_RANGE_END
 MAX_RECIPIENTS = MAX_RANGE_END
 PAGE_SIZE = 50
+# Eitaa official FAQ: subscriber list shows at most ~100 members; no in-list search.
+EITAA_CHANNEL_SUBSCRIBER_UI_LIMIT = 100
+EITAA_CHANNEL_SUBSCRIBER_LIMIT_NOTE = (
+    "ایتا در بخش «مشترکین» کانال فقط حدود ۱۰۰ عضو (معمولاً تازه‌ترین‌ها) را به مدیر نشان می‌دهد "
+    "و جستجو در این فهرست ندارد؛ برنامه نمی‌تواند فراتر از همان لیست UI دسترسی داشته باشد."
+)
 CONSENT_FIELDS = ("peer_id","name","consent_status","consent_at","consent_source")
 MAX_IMAGE = 8 * 1024 * 1024
 MAX_MEDIA = 100 * 1024 * 1024
@@ -82,6 +88,14 @@ SEARCH_INPUT = (
     "#search-container input, .search-super input.input-search-input, "
     "input.input-search-input, .search-input input"
 )
+AUTH_PHONE_INPUT_SELECTORS = (
+    "#sign-in-phone-number",
+    "#phone-number",
+    "input[type='tel']",
+    "input[inputmode='tel']",
+    ".input-field-phone .input-field-input",
+    ".input-field-phone input",
+)
 CHAT_LIST_SCROLL_JS = """(ul, options) => {
     let e=ul, fallback=null, scroller=null;
     while (e && e!==document.documentElement) {
@@ -113,7 +127,14 @@ LIST_ROWS_JS = r"""ul => {
             const eligible=Boolean(name && /^\d+$/.test(id) && name !== 'ایتا' &&
                 name !== 'پیام‌های ذخیره شده' && name !== 'پیام های ذخیره شده' &&
                 !text.includes('تبلیغات') && !text.includes('پیامهای ذخیره شده'));
-            return {id,name,eligible,pos:Math.round(el.getBoundingClientRect().top-top)};
+            const timeNode=(
+                el.querySelector('.dialog-title-details .message-time .i18n')
+                || el.querySelector('.dialog-title-details .message-time')
+                || el.querySelector('.row-title-right-secondary.dialog-title-details .message-time .i18n')
+                || el.querySelector('.row-time, .message-time')
+            );
+            const rowTime=(timeNode?.innerText||'').replace(/\\u200c/g,'').trim();
+            return {id,name,eligible,pos:Math.round(el.getBoundingClientRect().top-top),rowTime};
         })
         .filter(p=>/^-?\d+$/.test(p.id))
         .sort((a,b)=>a.pos-b.pos);
@@ -411,28 +432,32 @@ SUBSCRIBER_PANEL_ROWS_JS = (
     };
     const seen = new Set();
     const out = [];
+    const pushRow = (el, top) => {
+        const id = el.getAttribute('data-peer-id') || '';
+        if (!userPeer(id) || seen.has(id)) return;
+        seen.add(id);
+        let name = rowName(el) || ('مشترک ' + id);
+        let pos = 0;
+        try { pos = Math.round((el.getBoundingClientRect().top || 0) - top); } catch (e) {}
+        out.push({id, name, pos});
+    };
+    for (const ul of subscriberMemberLists()) {
+        const top = ul.getBoundingClientRect ? ul.getBoundingClientRect().top : 0;
+        for (const el of ul.querySelectorAll('a.chatlist-chat[data-peer-id]')) pushRow(el, top);
+    }
     for (const scope of subscriberScope()) {
         const top = scope.getBoundingClientRect ? scope.getBoundingClientRect().top : 0;
         for (const el of scope.querySelectorAll('a.chatlist-chat[data-peer-id]')) {
             const id = el.getAttribute('data-peer-id') || '';
             if (!userPeer(id) || seen.has(id)) continue;
             if (!vis(el)) continue;
-            seen.add(id);
-            let name = rowName(el);
-            if (!name) name = 'مشترک ' + id;
-            out.push({id, name, pos: Math.round(el.getBoundingClientRect().top - top)});
+            pushRow(el, top);
         }
     }
     if (!out.length) {
         for (const scope of subscriberScope()) {
             const top = scope.getBoundingClientRect ? scope.getBoundingClientRect().top : 0;
-            for (const el of scope.querySelectorAll('a.chatlist-chat[data-peer-id]')) {
-                const id = el.getAttribute('data-peer-id') || '';
-                if (!userPeer(id) || seen.has(id)) continue;
-                seen.add(id);
-                let name = rowName(el) || ('مشترک ' + id);
-                out.push({id, name, pos: Math.round((el.getBoundingClientRect().top || 0) - top)});
-            }
+            for (const el of scope.querySelectorAll('a.chatlist-chat[data-peer-id]')) pushRow(el, top);
         }
     }
     out.sort((a, b) => a.pos - b.pos);
@@ -523,11 +548,45 @@ SUBSCRIBER_PANEL_SCROLL_EVAL = (
     const maximum = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
     let next = prev;
     if (opts.mode === 'top') next = 0;
-    else if (opts.mode === 'advance') next = Math.min(maximum, prev + Math.max(1, scroller.clientHeight * (opts.stride || 0.55)));
+    else if (opts.mode === 'bottom') next = maximum;
+    else if (opts.mode === 'retreat') {
+        next = Math.max(0, prev - Math.max(1, scroller.clientHeight * (opts.stride || 0.55)));
+    } else if (opts.mode === 'advance') {
+        next = Math.min(maximum, prev + Math.max(1, scroller.clientHeight * (opts.stride || 0.55)));
+    }
     if (next !== prev) scroller.scrollTo({top: next, behavior: 'instant'});
-    return {before: prev, after: scroller.scrollTop, max: maximum};
+    const domUsers = (() => {
+        let n = 0;
+        for (const ul of subscriberMemberLists()) {
+            for (const el of ul.querySelectorAll('a.chatlist-chat[data-peer-id]')) {
+                if (userPeer(el.getAttribute('data-peer-id') || '')) n++;
+            }
+        }
+        return n;
+    })();
+    return {before: prev, after: scroller.scrollTop, max: maximum, domUsers};
 }"""
 )
+LAST_MESSAGE_UNIX_JS = r"""() => {
+    const vis = (el) => {
+        const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+        return r.width > 4 && r.height > 4 && s.display !== 'none' && s.visibility !== 'hidden';
+    };
+    const root = document.querySelector('.bubbles-inner, .bubbles, .chat');
+    if (!root) return null;
+    const bubbles = [...root.querySelectorAll('.bubble[data-timestamp], .bubble')].filter(vis);
+  const last = bubbles.length ? bubbles[bubbles.length - 1] : null;
+    if (!last) return null;
+    const raw = last.getAttribute('data-timestamp') || last.dataset?.timestamp;
+    if (raw && /^\\d+$/.test(String(raw))) return Number(raw);
+    const timeEl = last.querySelector('time[datetime]');
+    if (timeEl) {
+        const ms = Date.parse(timeEl.getAttribute('datetime') || '');
+        if (Number.isFinite(ms)) return Math.floor(ms / 1000);
+    }
+    return null;
+}"""
+
 RESOLVE_SUBJECT_JS = r"""() => {
     const tryParse = (s) => { try { return JSON.parse(s); } catch { return null; } };
     const pick = (obj, depth = 0) => {
@@ -588,6 +647,73 @@ _DIGITS_TO_ASCII = str.maketrans(_PERSIAN_DIGITS, _ASCII_DIGITS)
 
 def digits_to_ascii(value):
     return (value or "").translate(_DIGITS_TO_ASCII)
+
+
+def parse_jalali_date_text(text: str) -> date:
+    """Parse YYYY/MM/DD Jalali (Persian digits allowed) to Gregorian date."""
+    raw = digits_to_ascii(norm(text)).replace("-", "/").strip()
+    m = re.fullmatch(r"(\d{4})/(\d{1,2})/(\d{1,2})", raw)
+    if not m:
+        raise ValueError("تاریخ شمسی را به شکل ۱۴۰۳/۱۰/۰۱ (سال/ماه/روز) وارد کنید.")
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    try:
+        import jdatetime as jdt
+    except ImportError as exc:
+        raise ValueError(
+            "ماژول jdatetime برای تبدیل تاریخ شمسی نصب نیست. "
+            "در محیط توسعه: pip install jdatetime"
+        ) from exc
+    try:
+        return jdt.date(y, mo, d).togregorian()
+    except ValueError as exc:
+        raise ValueError("تاریخ شمسی نامعتبر است.") from exc
+
+
+def format_jalali_date(d: date) -> str:
+    try:
+        import jdatetime as jdt
+        j = jdt.date.fromgregorian(date=d)
+        return f"{j.year:04d}/{j.month:02d}/{j.day:02d}"
+    except Exception:
+        return d.isoformat()
+
+
+def try_parse_jalali_date_text(text: str) -> date | None:
+    try:
+        return parse_jalali_date_text(text)
+    except ValueError:
+        return None
+
+
+def infer_last_msg_date_from_list_label(label: str, ref: date | None = None) -> date | None:
+    """Parse Eitaa chat-list .message-time (e.g. ۱۴۰۴/۰۶/۱۷ or HH:MM or دیروز)."""
+    raw = norm(label)
+    if not raw:
+        return None
+    ref = ref or datetime.now().astimezone().date()
+    jalali = try_parse_jalali_date_text(raw)
+    if jalali is not None:
+        return jalali
+    compact = digits_to_ascii(raw)
+    if re.fullmatch(r"\d{1,2}:\d{2}", compact):
+        return ref
+    if raw in ("دیروز", "ديروز"):
+        return ref - timedelta(days=1)
+    if raw in ("امروز",):
+        return ref
+    return None
+
+
+def row_last_msg_in_date_range(row: dict, start_date: date, end_date: date, ref: date | None = None) -> bool:
+    ref = ref or datetime.now().astimezone().date()
+    list_label = row.get("rowTime") or ""
+    msg_day = infer_last_msg_date_from_list_label(list_label, ref)
+    if msg_day is None:
+        return False
+    compact = digits_to_ascii(norm(list_label))
+    if re.fullmatch(r"\d{1,2}:\d{2}", compact) and not (start_date <= ref <= end_date):
+        return False
+    return start_date <= msg_day <= end_date
 
 
 def atomic_json(path, obj):
@@ -1050,7 +1176,7 @@ class Application:
             imported=self.state.get("source")=="consent_csv"
             phone_list=self.state.get("source")=="phone_list"
             channel_subscribers=self.state.get("source")=="channel_subscribers"
-            walking=self.state.get("source")=="walk_personal"
+            walking=self.state.get("source") in ("walk_personal", "walk_date_range")
             if ((not people and not walking and not channel_subscribers) or (not imported and not phone_list and not channel_subscribers and not walking and len(people)>MAX_RECIPIENTS)
                     or len(set(ids)) != len(ids)
                     or any(r.get("status") not in {"pending", "sending", "submitted", "unknown", "cancelled"} for r in people)):
@@ -1218,6 +1344,171 @@ class Application:
         if re.search(r"[A-Za-z\u0600-\u06FF]", compact):
             return False
         return digits_to_ascii(compact) == token_a
+
+    def last_message_unix(self, page):
+        try:
+            ts = page.evaluate(LAST_MESSAGE_UNIX_JS)
+            if ts is None:
+                return None
+            ts = int(ts)
+            if ts > 10_000_000_000:
+                ts //= 1000
+            return ts if ts > 0 else None
+        except Exception:
+            return None
+
+    def last_message_local_date(self, page) -> date | None:
+        ts = self.last_message_unix(page)
+        if ts is None:
+            return None
+        return datetime.fromtimestamp(ts).astimezone().date()
+
+    def _collect_all_personal_chats(self, page, network):
+        """Scroll personal tab and return {peer_id: {id,name,rowTime,...}}."""
+        chats = self.ensure_personal_tab(page, network)
+        chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
+        collected = {}
+        idle_since = None
+        restarted = False
+        for _ in range(2500):
+            self.check(page, network)
+            chats = self.ensure_personal_tab(page, network, wait_list=False)
+            batch = chats.evaluate(LIST_ROWS_JS) or []
+            before = len(collected)
+            for row in batch:
+                if row.get("eligible") and row.get("id"):
+                    collected.setdefault(row["id"], row)
+            offset = chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "advance", "stride": 0.55})
+            moved = offset is not None and offset["after"] > offset["before"] + 0.5
+            if moved or len(collected) > before:
+                idle_since = None
+                page.wait_for_timeout(260)
+                continue
+            if idle_since is None:
+                idle_since = time.monotonic()
+            if time.monotonic() - idle_since < 8:
+                page.wait_for_timeout(450)
+                continue
+            if not restarted:
+                restarted = True
+                idle_since = None
+                chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
+                page.wait_for_timeout(350)
+                continue
+            break
+        return collected, chats
+
+    def discover_date_range(self, start_date: date, end_date: date):
+        if not isinstance(start_date, date) or not isinstance(end_date, date):
+            raise ValueError("بازه تاریخ نامعتبر است.")
+        if start_date > end_date:
+            raise ValueError("تاریخ شروع نباید بعد از تاریخ پایان باشد.")
+        span = (end_date - start_date).days + 1
+        if span > 366:
+            raise ValueError("بازه تاریخ حداکثر ۳۶۶ روز شمسی/میلادی متوالی مجاز است.")
+        with self.mutex:
+            self.preview = []
+            self.preview_token = None
+            self.preview_source = "personal_date_range"
+
+        start_label = format_jalali_date(start_date)
+        end_label = format_jalali_date(end_date)
+
+        def action(page, network):
+            collected, chats = self._collect_all_personal_chats(page, network)
+            self.log(
+                f"فهرست شخصی: {len(collected)} گفتگو. "
+                f"بررسی تاریخ آخرین پیام برای بازه {start_label} تا {end_label}…"
+            )
+            matched = []
+            verify_queue = []
+            today_ref = datetime.now().astimezone().date()
+            for pid, row in collected.items():
+                list_label = row.get("rowTime") or ""
+                msg_day = infer_last_msg_date_from_list_label(list_label, today_ref)
+                if msg_day is None:
+                    verify_queue.append((pid, row))
+                    continue
+                compact_time = digits_to_ascii(norm(list_label))
+                if re.fullmatch(r"\d{1,2}:\d{2}", compact_time) and not (
+                    start_date <= today_ref <= end_date
+                ):
+                    continue
+                if start_date <= msg_day <= end_date:
+                    matched.append(
+                        {
+                            "id": pid,
+                            "name": row.get("name") or pid,
+                            "rank": len(matched) + 1,
+                            "last_msg_date": msg_day.isoformat(),
+                            "last_msg_jalali": format_jalali_date(msg_day),
+                            "list_time": list_label,
+                        }
+                    )
+                    if len(matched) >= MAX_RANGE_END:
+                        break
+            self.log(
+                f"از روی تاریخ لیست پیوی: {len(matched)} گفتگو در بازه "
+                f"({len(collected) - len(verify_queue)} تاریخ خوانده شد)."
+            )
+            skipped_no_ts = 0
+            if len(matched) < MAX_RANGE_END and verify_queue:
+                self.log(
+                    f"{len(verify_queue)} گفتگو تاریخ لیست نداشت؛ بررسی داخل چت…"
+                )
+                for checked, (pid, row) in enumerate(verify_queue, start=1):
+                    if len(matched) >= MAX_RANGE_END:
+                        break
+                    self.check(page, network)
+                    person = {"id": pid, "name": row.get("name") or pid}
+                    chats = self.ensure_personal_tab(page, network, wait_list=False)
+                    try:
+                        chat = self.resolve_chat_row(page, network, chats, person, search_name=None)
+                        chat.first.click(timeout=8000)
+                    except Exception:
+                        try:
+                            self.locate_via_search(page, pid, person["name"], network)
+                        except Exception:
+                            skipped_no_ts += 1
+                            continue
+                    page.wait_for_timeout(320)
+                    msg_day = self.last_message_local_date(page)
+                    if msg_day is None:
+                        skipped_no_ts += 1
+                        continue
+                    if start_date <= msg_day <= end_date:
+                        matched.append(
+                            {
+                                "id": pid,
+                                "name": person["name"],
+                                "rank": len(matched) + 1,
+                                "last_msg_date": msg_day.isoformat(),
+                                "last_msg_jalali": format_jalali_date(msg_day),
+                                "list_time": row.get("rowTime") or "",
+                            }
+                        )
+                    if checked % 20 == 0:
+                        self.log(
+                            f"بررسی داخل چت: {checked}/{len(verify_queue)} · "
+                            f"{len(matched)} در بازه"
+                        )
+            if not matched:
+                note = ""
+                if skipped_no_ts:
+                    note = f" ({skipped_no_ts} گفتگو بدون زمان قابل‌خواندن)"
+                raise RuntimeError(
+                    f"هیچ گفتگویی با آخرین پیام در بازه {start_label} تا {end_label} پیدا نشد.{note}"
+                )
+            with self.mutex:
+                self.preview = matched
+                self.preview_token = secrets.token_hex(16)
+                self.login_ready = True
+            self.log(
+                f"بازه تاریخ: {len(matched)} گیرنده از {len(collected)} گفتگو "
+                f"(آخرین پیام بین {start_label} و {end_label})."
+            )
+
+        self.browser(action)
 
     def last_visible_chat_message(self, page):
         try:
@@ -1658,6 +1949,70 @@ class Application:
         if warning:
             raise RuntimeError("هشدار ایتا: " + warning)
 
+    def _focus_browser_page_for_user(self, page) -> bool:
+        """Move keyboard focus from Chrome's address bar into the Eitaa page (phone field on login)."""
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+        try:
+            cdp = page.context.new_cdp_session(page)
+            cdp.send("Page.bringToFront")
+        except Exception:
+            pass
+        try:
+            page.evaluate(
+                """() => {
+                    window.focus();
+                    const roots = ['#auth-pages', '#page-sign', '.auth', '#page-chats', '#root', 'body'];
+                    for (const sel of roots) {
+                        const el = document.querySelector(sel);
+                        if (!el) continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 50 || r.height < 50) continue;
+                        const x = Math.min(r.right - 12, r.left + Math.max(24, r.width * 0.35));
+                        const y = Math.min(r.bottom - 12, r.top + Math.max(24, r.height * 0.25));
+                        for (const type of ['mousedown', 'mouseup', 'click']) {
+                            el.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true, clientX: x, clientY: y, view: window}));
+                        }
+                        break;
+                    }
+                }"""
+            )
+        except Exception:
+            pass
+        try:
+            size = page.evaluate("() => ({ w: window.innerWidth, h: window.innerHeight })")
+            w = int(size.get("w") or 900)
+            h = int(size.get("h") or 700)
+            page.mouse.click(min(w - 48, max(140, w // 2)), min(h - 48, max(220, h // 2)))
+        except Exception:
+            try:
+                page.locator("body").click(position={"x": 48, "y": 120}, timeout=2500)
+            except Exception:
+                pass
+        for sel in AUTH_PHONE_INPUT_SELECTORS:
+            try:
+                loc = page.locator(sel).first
+                if not loc.is_visible(timeout=120):
+                    continue
+                loc.click(timeout=2500)
+                loc.focus(timeout=2500)
+                return True
+            except Exception:
+                continue
+        return False
+
+    def _prime_login_focus(self, page) -> None:
+        if page.locator(TAB).first.is_visible():
+            return
+        for wait_ms in (0, 350, 900):
+            if wait_ms:
+                page.wait_for_timeout(wait_ms)
+            if page.locator(TAB).first.is_visible():
+                return
+            self._focus_browser_page_for_user(page)
+
     def browser(self, action):
         # A separate Playwright instance per worker thread.
         from playwright.sync_api import sync_playwright
@@ -1677,6 +2032,11 @@ class Application:
                 network = []
                 page.on("response", lambda response: network.append(True) if response.status == 429 else None)
                 page.goto("https://web.eitaa.com", wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(250)
+                try:
+                    self._focus_browser_page_for_user(page)
+                except Exception:
+                    pass
                 try:
                     action(page, network)
                 except Exception as exc:
@@ -1693,7 +2053,8 @@ class Application:
 
     def login(self):
         def action(page, network):
-            self.log("مرورگر ایتا باز شد. اگر لازم است وارد حساب شوید.")
+            self.log("مرورگر ایتا باز شد. فوکوس روی صفحه ورود تنظیم می‌شود؛ شماره را در فیلد ایتا وارد کنید.")
+            self._prime_login_focus(page)
             deadline = time.monotonic() + 600
             while time.monotonic() < deadline:
                 self.check(page, network)
@@ -2065,20 +2426,44 @@ class Application:
         )
 
     def _scroll_subscriber_panel(self, page, options):
-        return page.evaluate(SUBSCRIBER_PANEL_SCROLL_EVAL, options)
+        result = page.evaluate(SUBSCRIBER_PANEL_SCROLL_EVAL, options)
+        mode = (options or {}).get("mode")
+        if mode in ("advance", "retreat", "bottom", "top"):
+            try:
+                loc = page.locator(
+                    ".selector-list-section-container .scrollable.scrollable-y:visible, "
+                    ".selector-list-section-container ul.chatlist:visible"
+                ).first
+                if loc.count() >= 1:
+                    loc.focus(timeout=1500)
+                    key = {"advance": "PageDown", "retreat": "PageUp", "bottom": "End", "top": "Home"}.get(mode)
+                    if key:
+                        page.keyboard.press(key)
+            except Exception:
+                pass
+        return result
+
+    def _log_subscriber_ui_cap_if_needed(self, seen_count: int, moved: dict | None):
+        if seen_count < EITAA_CHANNEL_SUBSCRIBER_UI_LIMIT - 5:
+            return
+        at_bottom = moved and moved.get("max", 0) > 0
+        if at_bottom and moved.get("after", 0) >= moved.get("max", 0) - 2:
+            self.log(EITAA_CHANNEL_SUBSCRIBER_LIMIT_NOTE)
 
     def _collect_channel_subscribers(self, page, network, channel_peer_id, channel_name):
         self._open_channel_subscribers_panel(page, network, channel_peer_id)
         observed = {}
         stuck_since = None
         load_grace = 12.0
+        last_moved = None
         for step in range(800):
             self.check(page, network)
             batch = page.evaluate(SUBSCRIBER_PANEL_ROWS_JS)
             for row in batch or []:
                 if row.get("id") and row.get("name"):
                     observed.setdefault(row["id"], row)
-            moved = self._scroll_subscriber_panel(page, {"mode": "advance", "stride": 0.55})
+            last_moved = self._scroll_subscriber_panel(page, {"mode": "advance", "stride": 0.55})
+            moved = last_moved
             advanced = moved and moved.get("after", 0) > moved.get("before", 0) + 0.5
             if not advanced:
                 if stuck_since is None:
@@ -2090,15 +2475,19 @@ class Application:
             if step % 8 == 0:
                 self.log(f"«{channel_name}»: {len(observed)} مشترک…")
             page.wait_for_timeout(280)
+        self._log_subscriber_ui_cap_if_needed(len(observed), last_moved)
         self._scroll_subscriber_panel(page, {"mode": "top"})
         return [{"id": k, "name": v["name"]} for k, v in sorted(observed.items(), key=lambda x: x[1].get("pos", 0))]
 
     def _iter_channel_subscribers(self, page, network, channel_id, channel_name):
         self._open_channel_subscribers_panel(page, network, channel_id)
         self._channel_subscribers_channel = str(channel_id)
+        self._scroll_subscriber_panel(page, {"mode": "top"})
+        page.wait_for_timeout(350)
         seen = set()
         stuck_since = None
         load_grace = 12.0
+        direction = "advance"
         for step in range(1200):
             self.check(page, network)
             batch = page.evaluate(SUBSCRIBER_PANEL_ROWS_JS) or []
@@ -2108,9 +2497,16 @@ class Application:
                     continue
                 seen.add(uid)
                 yield {"id": uid, "name": row["name"], "channel_id": channel_id, "channel_name": channel_name}
-            moved = self._scroll_subscriber_panel(page, {"mode": "advance", "stride": 0.55})
+            moved = self._scroll_subscriber_panel(page, {"mode": direction, "stride": 0.5})
             advanced = moved and moved.get("after", 0) > moved.get("before", 0) + 0.5
-            if not advanced:
+            retreated = moved and moved.get("after", 0) < moved.get("before", 0) - 0.5
+            if direction == "advance" and moved and moved.get("max", 0) > 0:
+                if moved.get("after", 0) >= moved.get("max", 0) - 2:
+                    direction = "retreat"
+                    stuck_since = None
+                    page.wait_for_timeout(300)
+                    continue
+            if not advanced and not retreated:
                 if stuck_since is None:
                     stuck_since = time.monotonic()
                 elif time.monotonic() - stuck_since >= load_grace:
@@ -2120,6 +2516,7 @@ class Application:
             if step % 12 == 0 and seen:
                 self.log(f"«{channel_name}»: {len(seen)} مشترک در حال پردازش…")
             page.wait_for_timeout(260)
+        self._log_subscriber_ui_cap_if_needed(len(seen), moved)
 
     def _channel_recipient_row(self, person, status, error=None):
         return {
@@ -2597,7 +2994,14 @@ class Application:
             elif raw is not None:
                 media_path = self.data_dir / ("media_" + cid + extension)
                 media_path.write_bytes(raw);media_type="image";media_name=media_path.name
-            source = "consent_csv" if imported else ("phone_list" if phone_list else "personal")
+            if imported:
+                source = "consent_csv"
+            elif phone_list:
+                source = "phone_list"
+            elif self.preview_source == "personal_date_range":
+                source = "personal_date_range"
+            else:
+                source = "personal"
             recipient_keys = ("id", "name", "rank")
             if imported:
                 recipient_keys += ("consent_status", "consent_at", "consent_source")
@@ -2678,6 +3082,73 @@ class Application:
         self.log("ارسال به همه گفتگوهای شخصی از بالای فهرست تا انتها آغاز شد.")
         self.begin("ارسال به همه پیوی‌ها", self.send_walk)
 
+    def prepare_date_range_walk(self, payload):
+        start_s = payload.get("date_range_start")
+        end_s = payload.get("date_range_end")
+        if not start_s or not end_s:
+            raise ValueError("بازه تاریخ شروع و پایان لازم است.")
+        try:
+            start_d = date.fromisoformat(str(start_s))
+            end_d = date.fromisoformat(str(end_s))
+        except ValueError as exc:
+            raise ValueError("بازه تاریخ ذخیره‌شده نامعتبر است.") from exc
+        if start_d > end_d:
+            raise ValueError("تاریخ شروع نباید بعد از تاریخ پایان باشد.")
+        with self.mutex:
+            if self.busy:
+                raise ValueError("عملیات دیگری در حال اجراست.")
+            if self.state and any(r["status"] in ("pending", "sending", "unknown") for r in self.state["recipients"]):
+                raise ValueError("ابتدا عملیات قبلی را کامل یا متوقف و تعیین تکلیف کنید.")
+            if payload.get("reviewed_recipients") is not True:
+                raise ValueError("قبل از ارسال، پیام را بررسی کنید.")
+            text, info, raw, extension, media_hash = self._store_media(payload)
+            content_hash = fingerprint(text, media_hash)
+            cid = datetime.now().strftime("%Y%m%d_%H%M%S_") + secrets.token_hex(4)
+            media_path = None
+            media_type = "text"
+            media_name = None
+            if info:
+                media_folder = self.data_dir / ("media_" + cid)
+                media_folder.mkdir()
+                media_path = media_folder / info["name"]
+                copy_media(info, media_path)
+                media_type = info["kind"]
+                media_name = info["name"]
+            elif raw is not None:
+                media_path = self.data_dir / ("media_" + cid + extension)
+                media_path.write_bytes(raw)
+                media_type = "image"
+                media_name = media_path.name
+            self.state = {
+                "id": cid,
+                "fingerprint": content_hash,
+                "message": text,
+                "media_type": media_type,
+                "media_path": str(media_path) if media_path else None,
+                "media_hash": media_hash,
+                "media_name": media_name,
+                "source": "walk_date_range",
+                "date_range_start": start_d.isoformat(),
+                "date_range_end": end_d.isoformat(),
+                "review_required": False,
+                "manual_repeat": False,
+                "image_path": str(media_path) if media_type == "image" else None,
+                "image": media_type == "image",
+                "created_at": now(),
+                "paused": False,
+                "pause_reason": None,
+                "recipients": [],
+                "walk_skipped": [],
+            }
+            self.save()
+            self.preview_token = None
+            self.preview = []
+        self.log(
+            "ارسال به پیوی‌هایی که آخرین پیامشان بین "
+            f"{format_jalali_date(start_d)} و {format_jalali_date(end_d)} است (بدون پیش‌نمایش)…"
+        )
+        self.begin("ارسال بازه تاریخ", self.send_date_range_walk)
+
     def walk_report_text(self, failed=None, reason=None):
         people = (self.state or {}).get("recipients") or []
         submitted = [r for r in people if r.get("status") == "submitted"]
@@ -2728,7 +3199,7 @@ class Application:
         with self.mutex:
             person["status"] = "cancelled"
             person["error"] = f"ارسال نشد (رد خودکار): {detail}"
-            if self.state.get("source") == "walk_personal":
+            if self.state.get("source") in ("walk_personal", "walk_date_range"):
                 skips = self.state.setdefault("walk_skipped", [])
                 skips.append(
                     {"id": person.get("id"), "name": person.get("name"), "error": detail[:200]}
@@ -2781,12 +3252,12 @@ class Application:
             detail = str(message)[:400]
             if user_stop:
                 detail = "توقف توسط کاربر."
-            elif self.state.get("source") == "walk_personal":
+            elif self.state.get("source") in ("walk_personal", "walk_date_range"):
                 detail = self.walk_report_text(failed=failed, reason=message)[:800]
             self.state["pause_reason"] = detail
             self.save()
         self.log("توقف عملیات: " + detail)
-        if self.state.get("source") == "walk_personal":
+        if self.state.get("source") in ("walk_personal", "walk_date_range"):
             report = self.state.get("walk_report") or {}
             if report.get("last_ok_name"):
                 self.log(
@@ -3044,6 +3515,125 @@ class Application:
             self.log(f"ارسال به همه پیوی‌های قابل مشاهده تمام شد. در این اجرا {sent_here} پیام ارسال شد.")
             self.log(summary)
             self._log_skip_summary()
+        try:
+            self.browser(action)
+        except Exception as exc:
+            self.pause(exc)
+
+    def send_date_range_walk(self):
+        send_key = self.send_key
+        if send_key not in ("Enter", "Control+Enter"):
+            raise ValueError("کلید ارسال نامعتبر است.")
+        start_d = date.fromisoformat(self.state["date_range_start"])
+        end_d = date.fromisoformat(self.state["date_range_end"])
+        self.log(
+            "کلید ارسال: "
+            + send_key
+            + f" · بازه {format_jalali_date(start_d)} تا {format_jalali_date(end_d)}"
+        )
+
+        def action(page, network):
+            self.personal(page, network)
+            history = self.previous_statuses(self.state.get("fingerprint"))
+            skip = {r["id"] for r in self.state["recipients"] if r["status"] in ("submitted", "cancelled")}
+            skip.update(pid for pid, st in history.items() if st in ("submitted", "uncertain"))
+            skip.update(self.blocked_ids())
+            out_of_range = set()
+            if skip:
+                self.log(f"طبق سابقه و مسدودی، {len(skip)} گفتگو رد می‌شود.")
+            chats = self.ensure_personal_tab(page, network)
+            chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
+            idle_since = None
+            restarted = False
+            sent_here = 0
+            today_ref = datetime.now().astimezone().date()
+
+            def pick_next(batch):
+                for row in batch:
+                    if not row.get("eligible") or row["id"] in skip:
+                        continue
+                    if row_last_msg_in_date_range(row, start_d, end_d, today_ref):
+                        return row
+                    out_of_range.add(row["id"])
+                return None
+
+            while True:
+                self.check(page, network)
+                chats = self.ensure_personal_tab(page, network, wait_list=False)
+                batch = chats.evaluate(LIST_ROWS_JS) or []
+                skip.update(out_of_range)
+                nxt = pick_next(batch)
+                if nxt:
+                    idle_since = None
+                    restarted = False
+                    person = {
+                        "id": nxt["id"],
+                        "name": nxt["name"],
+                        "rank": sent_here + 1,
+                        "status": "pending",
+                        "error": None,
+                    }
+                    with self.mutex:
+                        existing = next(
+                            (r for r in self.state["recipients"] if r["id"] == person["id"]), None
+                        )
+                        if existing:
+                            if existing["status"] != "pending":
+                                skip.add(person["id"])
+                                continue
+                            person = existing
+                        else:
+                            self.state["recipients"].append(person)
+                            self.save()
+                    try:
+                        chat = self.resolve_chat_row(page, network, chats, person, search_name=None)
+                        self.log(f"ارسال به {person['name']} (تاریخ لیست: {nxt.get('rowTime', '')})…")
+                        self.deliver_open_chat(page, network, person, send_key, chat, chats=chats)
+                        skip.add(person["id"])
+                        sent_here += 1
+                        with self.mutex:
+                            self.walk_report_text()
+                            self.save()
+                        self.log(f"{person['name']}: ارسال شد ({sent_here} نفر در بازه).")
+                    except Exception as exc:
+                        if self._is_fatal_send_error(exc):
+                            raise
+                        self._record_skip(person, exc)
+                        skip.add(person["id"])
+                        chats = self.ensure_personal_tab(page, network, wait_list=False)
+                        continue
+                    page.wait_for_timeout(180)
+                    continue
+                offset = chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "advance", "stride": 0.55})
+                moved = offset is not None and offset["after"] > offset["before"] + 0.5
+                if moved:
+                    idle_since = None
+                    page.wait_for_timeout(280)
+                    continue
+                if idle_since is None:
+                    idle_since = time.monotonic()
+                    self.log("انتهای بخش فعلی فهرست؛ منتظر ردیف تازه یا پایان…")
+                if time.monotonic() - idle_since < 8:
+                    page.wait_for_timeout(500)
+                    continue
+                if not restarted:
+                    restarted = True
+                    idle_since = None
+                    out_of_range.clear()
+                    self.log("یک‌بار از بالای فهرست دوباره اسکن می‌شود…")
+                    chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
+                    page.wait_for_timeout(400)
+                    continue
+                break
+            with self.mutex:
+                self.state["paused"] = False
+                self.state["pause_reason"] = None
+                summary = self.walk_report_text()
+                self.save()
+            self.log(f"ارسال بازه تاریخ تمام شد. {sent_here} پیام ارسال شد؛ خارج بازه: {len(out_of_range)}.")
+            self.log(summary)
+            self._log_skip_summary()
+
         try:
             self.browser(action)
         except Exception as exc:
@@ -4645,7 +5235,7 @@ class Application:
                 raise ValueError("عملیات متوقف‌شده برای ادامه وجود ندارد.")
             if any(r["status"] in ("sending", "unknown") for r in self.state["recipients"]):
                 raise ValueError("ابتدا نتیجه ارسال نامشخص را در گفت‌وگوی همان مخاطب بررسی و ثبت کنید.")
-            walking = self.state.get("source") == "walk_personal"
+            walking = self.state.get("source") in ("walk_personal", "walk_date_range")
             channel_subscribers = self.state.get("source") == "channel_subscribers"
             if not walking and not channel_subscribers and not any(r["status"] == "pending" for r in self.state["recipients"]):
                 raise ValueError("گیرنده در انتظار باقی نمانده است.")
@@ -4653,9 +5243,14 @@ class Application:
             self.state["pause_reason"] = None
             self.save()
         src = self.state.get("source")
-        cont = self.send_walk if src == "walk_personal" else (
-            self.send_channel_subscribers if src == "channel_subscribers" else self.send
-        )
+        if src == "walk_personal":
+            cont = self.send_walk
+        elif src == "walk_date_range":
+            cont = self.send_date_range_walk
+        elif src == "channel_subscribers":
+            cont = self.send_channel_subscribers
+        else:
+            cont = self.send
         self.begin("در حال ادامه", cont)
 
     def resolve(self, payload):
@@ -4676,7 +5271,7 @@ class Application:
         with self.mutex:
             if self.busy or not self.state:
                 raise ValueError("در حال اجرا یا بدون عملیات ذخیره‌شده است.")
-            walking = self.state.get("source") == "walk_personal"
+            walking = self.state.get("source") in ("walk_personal", "walk_date_range")
             if any(r["status"] == "sending" for r in self.state["recipients"]):
                 raise ValueError("ابتدا ارسال نامشخص را بررسی کنید یا منتظر پایان توقف بمانید.")
             if not walking and any(r["status"] == "unknown" for r in self.state["recipients"]):

@@ -28,6 +28,7 @@ a = Analysis(
         "accounts",
         "core",
         "openpyxl",
+        "jdatetime",
     ]
     + _playwright_hidden,
     hookspath=[],

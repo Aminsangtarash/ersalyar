@@ -8,23 +8,25 @@ import os
 import re
 import sys
 import tempfile
+from datetime import date, timedelta
 from pathlib import Path
 
 try:
-    from PySide6.QtCore import Qt, QTimer, QSize, QLockFile, QUrl
+    from PySide6.QtCore import Qt, QTimer, QSize, QLockFile, QUrl, Signal
     from PySide6.QtGui import QFont, QFontDatabase, QIcon, QPixmap, QColor, QTextOption, QDesktopServices
-    from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QFrame,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QComboBox,QSpinBox,QPlainTextEdit,QListWidget,QListWidgetItem,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,QFileDialog,QInputDialog,QMessageBox,QScrollArea,QSizePolicy,QButtonGroup,QRadioButton,QLineEdit,QProgressBar,QDialog,QCheckBox)
+    from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QFrame,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QComboBox,QSpinBox,QPlainTextEdit,QListWidget,QListWidgetItem,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,QFileDialog,QInputDialog,QMessageBox,QScrollArea,QSizePolicy,QButtonGroup,QRadioButton,QLineEdit,QProgressBar,QDialog,QCheckBox,QStackedWidget)
     QT_API = "PySide6"
 except ImportError:
     # Compatibility fallback used for local Linux UI validation; Windows setup installs PySide6.
-    from PySide2.QtCore import Qt, QTimer, QSize, QLockFile, QUrl
+    from PySide2.QtCore import Qt, QTimer, QSize, QLockFile, QUrl, Signal
     from PySide2.QtGui import QFont, QFontDatabase, QIcon, QPixmap, QColor, QTextOption, QDesktopServices
-    from PySide2.QtWidgets import (QApplication,QMainWindow,QWidget,QFrame,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QComboBox,QSpinBox,QPlainTextEdit,QListWidget,QListWidgetItem,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,QFileDialog,QInputDialog,QMessageBox,QScrollArea,QSizePolicy,QButtonGroup,QRadioButton,QLineEdit,QProgressBar,QDialog,QCheckBox)
+    from PySide2.QtWidgets import (QApplication,QMainWindow,QWidget,QFrame,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QComboBox,QSpinBox,QPlainTextEdit,QListWidget,QListWidgetItem,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,QFileDialog,QInputDialog,QMessageBox,QScrollArea,QSizePolicy,QButtonGroup,QRadioButton,QLineEdit,QProgressBar,QDialog,QCheckBox,QStackedWidget)
     QT_API = "PySide2"
 
 from accounts import AccountStore
 from core import (
     APP,
+    EITAA_CHANNEL_SUBSCRIBER_LIMIT_NOTE,
     DEFAULT_OPT_OUT_TOKEN,
     MAX_RECIPIENTS,
     MAX_RANGE_SIZE,
@@ -38,12 +40,24 @@ from core import (
     opt_out_footer_suffix,
     read_json,
     DuplicateRecipientsError,
+    format_jalali_date,
 )
 from licensing.client import LicenseAPIError, LicenseClient, LicenseOfflineError
 from licensing.user_messages import explain_license_error, license_banner_for_state, license_offline_banner
 from licensing.config import API_BASE
 
 RESOURCES = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
+
+# Bundled UI font (OFL). Kadobin-style apps often use IRANSansX; if that family is installed on
+# the PC we prefer it (user license); otherwise Vazirmatn FD with Persian digits.
+UI_FONT_FAMILY = "Vazirmatn FD"
+UI_FONT_FILES = (
+    "Vazirmatn-FD-Regular.ttf",
+    "Vazirmatn-FD-Medium.ttf",
+    "Vazirmatn-FD-SemiBold.ttf",
+    "Vazirmatn-FD-Bold.ttf",
+)
+SYSTEM_UI_FONT_CANDIDATES = ("IRANSansXFaNum", "IRANSansX", "IRANSans")
 
 # Win32/Qt: several extensions in one filter use «;» — default shows both xlsx and csv.
 PHONE_LIST_FILE_FILTERS = [
@@ -96,7 +110,7 @@ QFrame#metric[metric="sent"] { background: #e9f7ef; }
 QFrame#metric[metric="pending"] { background: #fff3e5; }
 QLabel#metricValue[metric="sent"] { color: #16835d; }
 QLabel#metricValue[metric="pending"] { color: #ce6814; }
-QPushButton { background: #ffffff; border: 1px solid #d5dce5; border-radius: 8px; padding: 6px 12px; min-height: 20px; font-weight: 700; }
+QPushButton { background: #ffffff; border: 1px solid #d5dce5; border-radius: 8px; padding: 6px 12px; min-height: 20px; font-weight: 600; }
 QPushButton:hover { background: #f3f6fa; }
 QPushButton:pressed { background: #e7eef5; }
 QPushButton:disabled { color: #9da7b4; background: #f4f5f7; border-color: #e4e8ec; }
@@ -119,7 +133,35 @@ QScrollArea { border: 0; }
 QScrollBar:vertical { width: 10px; background: transparent; margin: 2px; }
 QScrollBar::handle:vertical { background: #cdd5df; border-radius: 4px; min-height: 24px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QFrame#onboardCard { background: white; border: 1px solid #dfe6ee; border-radius: 14px; max-width: 440px; }
+QWidget#onboardRoot { background: #edf1f6; }
+QFrame#navSidebar { background: #152a42; border: none; border-radius: 12px; }
+QLabel#navTitle { color: #ffffff; font-size: 15px; font-weight: 700; padding: 2px 4px 8px 4px; }
+QListWidget#navMenu { background: transparent; border: none; border-radius: 0; padding: 4px 2px; color: #eef3f9; outline: 0; }
+QListWidget#navMenu::item { padding: 11px 14px; border-radius: 8px; border: none; margin: 3px 0; color: #eef3f9; }
+QListWidget#navMenu::item:hover { background: #1f3d5c; }
+QListWidget#navMenu::item:selected { background: #d66312; color: #ffffff; font-weight: 700; }
+QListWidget#navMenu::item:disabled { color: #5c6d82; background: transparent; }
+QListWidget#navMenu:disabled { background: #122538; }
+QListWidget#navMenu:disabled::item { color: #5c6d82; }
+QComboBox, QSpinBox, QLineEdit { min-height: 34px; padding: 6px 10px; }
+QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: left center; width: 28px; border-left: 1px solid #d8dfe8; border-top-right-radius: 0; border-bottom-right-radius: 0; background: #f4f6f9; }
+QComboBox::drop-down:hover { background: #e9eef4; }
+QComboBox QAbstractItemView { background: white; border: 1px solid #d8dfe8; selection-background-color: #fff0e1; selection-color: #70350e; padding: 4px; outline: 0; }
+QSpinBox::up-button, QSpinBox::down-button { width: 22px; background: #f4f6f9; border: 1px solid #d8dfe8; }
+QSpinBox::up-button:hover, QSpinBox::down-button:hover { background: #e9eef4; }
+QSpinBox::up-arrow, QSpinBox::down-arrow { width: 8px; height: 8px; }
 """
+
+SEND_MODES = (
+    ("send_all", "ارسال به همه پیوی‌ها"),
+    ("range", "ارسال به بازه"),
+    ("channel", "ارسال به اعضای کانال"),
+    ("phone_list", "ارسال با لیست شماره"),
+    ("by_date", "ارسال با تاریخ"),
+)
+SEND_MODE_INDEX = {m[0]: i for i, m in enumerate(SEND_MODES)}
+APP_PHASE_INDEX = {"license": 0, "login": 1, "main": 2}
 
 
 def label(text="", name=None, wrap=False):
@@ -147,6 +189,144 @@ def hrow(*widgets):
     return lay
 
 
+def field_height(w, h=36):
+    w.setMinimumHeight(h)
+    return w
+
+
+JALALI_MONTH_NAMES = (
+    "فروردین",
+    "اردیبهشت",
+    "خرداد",
+    "تیر",
+    "مرداد",
+    "شهریور",
+    "مهر",
+    "آبان",
+    "آذر",
+    "دی",
+    "بهمن",
+    "اسفند",
+)
+
+
+def _jalali_days_in_month(year: int, month: int) -> int:
+    import jdatetime as jdt
+
+    if month <= 6:
+        return 31
+    if month <= 11:
+        return 30
+    return 30 if jdt.date.isleap(year) else 29
+
+
+def _current_jalali_year() -> int:
+    import jdatetime as jdt
+
+    return int(jdt.date.today().year)
+
+
+class JalaliDateSelector(QWidget):
+    """Jalali (Shamsi) date as three dropdowns: day, month, year."""
+
+    value_changed = Signal()
+
+    def __init__(self, parent=None, *, year_min: int = 1395, year_max: int | None = None):
+        super().__init__(parent)
+        self._block = False
+        year_max = year_max if year_max is not None else _current_jalali_year()
+        if year_max < year_min:
+            year_max = year_min
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        self.day_cb = field_height(QComboBox())
+        self.day_cb.setMinimumWidth(72)
+        self.month_cb = field_height(QComboBox())
+        self.month_cb.setMinimumWidth(148)
+        self.year_cb = field_height(QComboBox())
+        self.year_cb.setMinimumWidth(92)
+
+        for month in range(1, 13):
+            self.month_cb.addItem(f"{fa(f'{month:02d}')} {JALALI_MONTH_NAMES[month - 1]}", month)
+        for year in range(year_max, year_min - 1, -1):
+            self.year_cb.addItem(fa(year), year)
+
+        lay.addWidget(label("روز"))
+        lay.addWidget(self.day_cb)
+        lay.addWidget(label("ماه"))
+        lay.addWidget(self.month_cb)
+        lay.addWidget(label("سال"))
+        lay.addWidget(self.year_cb)
+
+        self.day_cb.currentIndexChanged.connect(self._on_part_changed)
+        self.month_cb.currentIndexChanged.connect(self._on_month_year_changed)
+        self.year_cb.currentIndexChanged.connect(self._on_month_year_changed)
+
+        today = date.today()
+        self.set_gregorian(today)
+
+    def _emit(self):
+        if not self._block:
+            self.value_changed.emit()
+
+    def _on_part_changed(self, *_args):
+        self._emit()
+
+    def _on_month_year_changed(self, *_args):
+        self._rebuild_days()
+        self._emit()
+
+    def _rebuild_days(self):
+        year = self.year_cb.currentData()
+        month = self.month_cb.currentData()
+        if year is None or month is None:
+            return
+        max_day = _jalali_days_in_month(int(year), int(month))
+        prev_day = self.day_cb.currentData() or 1
+        self.day_cb.blockSignals(True)
+        self.day_cb.clear()
+        for day in range(1, max_day + 1):
+            self.day_cb.addItem(fa(f"{day:02d}"), day)
+        want = min(int(prev_day), max_day)
+        idx = self.day_cb.findData(want)
+        self.day_cb.setCurrentIndex(idx if idx >= 0 else 0)
+        self.day_cb.blockSignals(False)
+
+    def set_gregorian(self, value: date):
+        import jdatetime as jdt
+
+        j = jdt.date.fromgregorian(date=value)
+        self.set_jalali(j.year, j.month, j.day)
+
+    def set_jalali(self, year: int, month: int, day: int):
+        self._block = True
+        y_idx = self.year_cb.findData(int(year))
+        m_idx = self.month_cb.findData(int(month))
+        if y_idx >= 0:
+            self.year_cb.setCurrentIndex(y_idx)
+        if m_idx >= 0:
+            self.month_cb.setCurrentIndex(m_idx)
+        self._rebuild_days()
+        d_idx = self.day_cb.findData(int(day))
+        if d_idx >= 0:
+            self.day_cb.setCurrentIndex(d_idx)
+        self._block = False
+
+    def to_gregorian(self) -> date:
+        import jdatetime as jdt
+
+        year = int(self.year_cb.currentData())
+        month = int(self.month_cb.currentData())
+        day = int(self.day_cb.currentData())
+        try:
+            return jdt.date(year, month, day).togregorian()
+        except ValueError as exc:
+            raise ValueError("تاریخ شمسی انتخاب‌شده نامعتبر است.") from exc
+
+
 class Window(QMainWindow):
     def __init__(self, store, license_client: LicenseClient | None = None):
         super().__init__()
@@ -155,12 +335,16 @@ class Window(QMainWindow):
         self.active_account_id = store.current
         self.preview_token=None; self.preview_items=[];self.checked_ids=set();self.preview_page=0;self.status_page=0;self.rendered_preview_page=None;self.last_state_json=None;self.last_logs=None
         self.media_file=None;self.media_kind=None;self.view_cache={};self.close_when_idle=False
+        self.current_send_mode="send_all"
+        self._app_phase="main"
         self.rebuild_engine()
         self.setWindowTitle("ارسال‌یار ایتا | نسخه جدید")
         self.setWindowIcon(QIcon(str(RESOURCES/"app.ico")))
         self.setLayoutDirection(Qt.RightToLeft)
         self.resize(1250,890);self.setMinimumSize(850,640)
         self.build()
+        self._app_phase = self._resolve_app_phase()
+        self.app_stack.setCurrentIndex(APP_PHASE_INDEX[self._app_phase])
         self.reload_accounts()
         self.sync_opt_out_from_engine()
         self.run_license_validate()
@@ -224,6 +408,7 @@ class Window(QMainWindow):
             self.fail(exc)
         self.update_license_banner()
         self.update_license_action_hint()
+        self._apply_app_phase()
         self.update_controls()
 
     @staticmethod
@@ -237,6 +422,8 @@ class Window(QMainWindow):
 
     def update_license_action_hint(self):
         """کوتاه‌راهنمای پایین صفحه وقتی لایسنس مانع کار است."""
+        if getattr(self, "_app_phase", "main") != "main":
+            return
         if not self.license.enforce or self.license.offline:
             return
         row = self._active_account_row()
@@ -261,22 +448,38 @@ class Window(QMainWindow):
             self.fail(short)
 
     def update_license_banner(self):
-        if not hasattr(self, "license_banner"):
-            return
+        phase = getattr(self, "_app_phase", "main")
+        row = self._active_account_row()
+        login_ready = bool(self.view_cache.get("login_ready")) if hasattr(self, "view_cache") else False
         if not self.license.enforce:
-            self.license_banner.hide()
+            if hasattr(self, "license_banner"):
+                self.license_banner.hide()
+            if hasattr(self, "login_onboard_banner"):
+                self.login_onboard_banner.hide()
             return
+        text = ""
         if self.license.offline:
             extra = self.license.last_connect_error or self.license.api_base
-            self.license_banner.setText(
-                license_offline_banner(api_base=self.license.api_base, extra=extra)
-            )
-            self.license_banner.show()
+            text = license_offline_banner(api_base=self.license.api_base, extra=extra)
+        else:
+            state = self.license.current_state(self.active_account_id, local_row=row)
+            text = license_banner_for_state(state, login_ready=login_ready)
+        if phase == "login" and hasattr(self, "login_onboard_banner"):
+            if text:
+                self.login_onboard_banner.setText(text)
+                self.login_onboard_banner.show()
+            else:
+                self.login_onboard_banner.hide()
+            if hasattr(self, "license_banner"):
+                self.license_banner.hide()
+            if hasattr(self, "license_onboard_retry"):
+                self.license_onboard_retry.setVisible(bool(self.license.offline))
             return
-        row = self._active_account_row()
-        state = self.license.current_state(self.active_account_id, local_row=row)
-        login_ready = bool(self.view_cache.get("login_ready")) if hasattr(self, "view_cache") else False
-        text = license_banner_for_state(state, login_ready=login_ready)
+        if phase == "license" and hasattr(self, "license_onboard_retry"):
+            self.license_onboard_retry.setVisible(bool(self.license.offline))
+            return
+        if not hasattr(self, "license_banner"):
+            return
         if text:
             self.license_banner.setText(text)
             self.license_banner.show()
@@ -325,71 +528,474 @@ class Window(QMainWindow):
         except Exception as exc:
             self.fail(exc)
 
+    def _account_allowed(self, row: dict) -> bool:
+        state = self.license.current_state(row["id"], local_row=row)
+        if state == "allowed":
+            return True
+        if (row.get("bound_eitaa_subject") or "").strip():
+            return True
+        return (row.get("license_status") or "").strip().lower() == "allowed"
+
+    def _any_account_has_license(self) -> bool:
+        if not self.license.enforce:
+            return True
+        return any((r.get("license_id") or "").strip() for r in self.store.list())
+
+    def _any_account_allowed(self) -> bool:
+        return any(self._account_allowed(r) for r in self.store.list())
+
+    def _resolve_app_phase(self) -> str:
+        if not self._any_account_has_license():
+            return "license"
+        if not self.license.enforce:
+            return "main"
+        if not self._any_account_allowed():
+            return "login"
+        return "main"
+
+    def _prepare_login_target_account(self):
+        for row in self.store.list():
+            if (row.get("license_id") or "").strip() and not self._account_allowed(row):
+                if row["id"] != self.active_account_id:
+                    self.switch_to(row["id"])
+                return
+        if not self._account_allowed(self._active_account_row()):
+            for row in self.store.list():
+                if (row.get("license_id") or "").strip():
+                    if row["id"] != self.active_account_id:
+                        self.switch_to(row["id"])
+                    return
+
+    def _reload_login_onboard_accounts(self):
+        if not hasattr(self, "login_onboard_accounts"):
+            return
+        self.login_onboard_accounts.blockSignals(True)
+        self.login_onboard_accounts.clear()
+        for row in self.store.list():
+            if (row.get("license_id") or "").strip():
+                self.login_onboard_accounts.addItem(row["name"], row["id"])
+        idx = self.login_onboard_accounts.findData(self.active_account_id)
+        if idx >= 0:
+            self.login_onboard_accounts.setCurrentIndex(idx)
+        self.login_onboard_accounts.blockSignals(False)
+        self.login_onboard_accounts.setVisible(self.login_onboard_accounts.count() > 1)
+
+    def _apply_app_phase(self):
+        if self.engine.view(self.preview_page, self.status_page, PAGE_SIZE).get("busy"):
+            return
+        phase = self._resolve_app_phase()
+        if phase == "login":
+            self._prepare_login_target_account()
+            self._reload_login_onboard_accounts()
+        if phase == self._app_phase:
+            return
+        self._app_phase = phase
+        self.app_stack.setCurrentIndex(APP_PHASE_INDEX[phase])
+        if phase == "license":
+            self.fail("")
+        if phase == "login":
+            self._reload_login_onboard_accounts()
+
+    def _clear_preview_for_mode_switch(self):
+        with self.engine.mutex:
+            if not self.engine.busy:
+                self.engine.preview = []
+                self.engine.preview_token = None
+                self.engine.preview_source = "personal"
+        self.preview_token = None
+        self.preview_items = []
+        self.checked_ids.clear()
+        self.preview_page = 0
+        self.rendered_preview_page = None
+        self.render_preview([])
+
+    def _select_send_mode(self, mode: str, *, clear_preview: bool = True):
+        if mode not in SEND_MODE_INDEX:
+            return
+        if mode == self.current_send_mode:
+            self.send_mode_stack.setCurrentIndex(SEND_MODE_INDEX[mode])
+            return
+        if self.engine.view(self.preview_page, self.status_page, PAGE_SIZE).get("busy"):
+            return
+        self.current_send_mode = mode
+        self.nav_menu.blockSignals(True)
+        self.nav_menu.setCurrentRow(SEND_MODE_INDEX[mode])
+        self.nav_menu.blockSignals(False)
+        self.send_mode_stack.setCurrentIndex(SEND_MODE_INDEX[mode])
+        if clear_preview:
+            self._clear_preview_for_mode_switch()
+        self.update_controls()
+
+    def _on_nav_mode_changed(self, row: int):
+        if row < 0:
+            return
+        item = self.nav_menu.item(row)
+        if not item or not item.flags() & Qt.ItemIsEnabled:
+            return
+        mode = item.data(Qt.UserRole)
+        if mode == self.current_send_mode:
+            return
+        if self.engine.view(self.preview_page, self.status_page, PAGE_SIZE).get("busy"):
+            self.nav_menu.blockSignals(True)
+            self.nav_menu.setCurrentRow(SEND_MODE_INDEX.get(self.current_send_mode, 0))
+            self.nav_menu.blockSignals(False)
+            return
+        self.current_send_mode = mode
+        self.send_mode_stack.setCurrentIndex(SEND_MODE_INDEX[mode])
+        self._clear_preview_for_mode_switch()
+        self.update_controls()
+
+    def _set_nav_mode_from_preview(self):
+        if not hasattr(self, "nav_menu"):
+            return
+        v = self.view_cache
+        src = v.get("preview_source")
+        state = (v.get("state") or {})
+        if state.get("source") == "channel_subscribers" or src == "admin_channels":
+            mode = "channel"
+        elif src == "phone_list":
+            mode = "phone_list"
+        elif src in ("consent_csv", "personal_date_range"):
+            mode = "by_date"
+        else:
+            mode = self.current_send_mode
+        if mode == self.current_send_mode:
+            return
+        if self.engine.view(self.preview_page, self.status_page, PAGE_SIZE).get("busy"):
+            return
+        self.current_send_mode = mode
+        self.nav_menu.blockSignals(True)
+        self.nav_menu.setCurrentRow(SEND_MODE_INDEX.get(mode, 0))
+        self.nav_menu.blockSignals(False)
+        self.send_mode_stack.setCurrentIndex(SEND_MODE_INDEX.get(mode, 0))
+
+    def submit_license_onboarding(self):
+        code = (self.license_key_input.text() or "").strip()
+        if not code:
+            self._fail_license_onboard("کلید فعال‌سازی خالی است.")
+            return
+        if self.engine.view(self.preview_page, self.status_page, PAGE_SIZE)["busy"]:
+            return
+        try:
+            result = self.license.redeem(code)
+            license_id = result.get("license_id")
+            if not license_id:
+                raise LicenseAPIError("پاسخ سرور نامعتبر است.")
+            self.store.attach_license(self.active_account_id, license_id, result.get("status", "pending_bind"))
+            self._save_license_token_from_redeem(self.active_account_id, result)
+            self.rebuild_engine()
+            self.run_license_validate()
+            self._fail_license_onboard("")
+            self.license_key_input.clear()
+            self._apply_app_phase()
+        except LicenseOfflineError as exc:
+            self.license.offline = True
+            self.run_license_validate()
+            self._fail_license_onboard(exc)
+        except Exception as exc:
+            self._fail_license_onboard(exc)
+
+    def _fail_license_onboard(self, message):
+        w = getattr(self, "license_onboard_error", None)
+        if w is None:
+            self.fail(message)
+            return
+        if message in (None, ""):
+            w.setText("")
+            w.hide()
+            return
+        if isinstance(message, (LicenseAPIError, LicenseOfflineError)):
+            text = explain_license_error(message)
+        else:
+            raw = str(message)
+            text = explain_license_error(raw) if _looks_like_license_issue(raw) else raw
+        w.setText(text)
+        w.setVisible(bool(text))
+
+    def _fail_login_onboard(self, message):
+        w = getattr(self, "login_onboard_error", None)
+        if w is None:
+            self.fail(message)
+            return
+        if message in (None, ""):
+            w.setText("")
+            w.hide()
+            return
+        text = str(message)
+        if isinstance(message, (LicenseAPIError, LicenseOfflineError)):
+            text = explain_license_error(message)
+        w.setText(text)
+        w.setVisible(bool(text))
+
+    def change_login_onboard_account(self, index):
+        if index < 0:
+            return
+        account_id = self.login_onboard_accounts.itemData(index)
+        if account_id == self.active_account_id:
+            return
+        if self.engine.view(self.preview_page, self.status_page, PAGE_SIZE)["busy"]:
+            self._reload_login_onboard_accounts()
+            return
+        self.switch_to(account_id)
+
     def build(self):
-        root=QWidget();root.setObjectName("root");self.setCentralWidget(root)
-        outer=QVBoxLayout(root);outer.setContentsMargins(18,13,18,12);outer.setSpacing(10)
-        header,hl=card("header");hl.setContentsMargins(16,8,16,8);header.setMaximumHeight(82)
-        h=QHBoxLayout();h.setSpacing(12)
-        icon=QLabel();icon.setPixmap(QIcon(str(RESOURCES/"app.ico")).pixmap(45,45));icon.setFixedSize(45,45)
-        titles=QVBoxLayout();titles.setSpacing(1);titles.addWidget(label("ارسال‌یار ایتا","brandTitle"));titles.addWidget(label("مدیریت پیام، گیرندگان و گزارش ارسال","brandSub"))
-        h.addWidget(icon);h.addLayout(titles);h.addStretch(1)
-        self.phase=label("آماده","statusPill");self.phase.setAlignment(Qt.AlignCenter);h.addWidget(self.phase)
-        self.exit_btn=button("خروج");self.exit_btn.clicked.connect(self.close);h.addWidget(self.exit_btn)
-        hl.addLayout(h);outer.addWidget(header)
+        root = QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.app_stack = QStackedWidget()
+        outer.addWidget(self.app_stack, 1)
+
+        self.app_stack.addWidget(self._build_phase_license())
+        self.app_stack.addWidget(self._build_phase_login())
+        self.app_stack.addWidget(self._build_phase_main())
+
+    def _onboard_page(self, title: str, subtitle: str):
+        page = QWidget()
+        page.setObjectName("onboardRoot")
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 24, 24, 24)
+        top = QHBoxLayout()
+        top.addStretch(1)
+        exit_ob = button("خروج")
+        exit_ob.clicked.connect(self.close)
+        top.addWidget(exit_ob)
+        lay.addLayout(top)
+        lay.addStretch(2)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        card_f, cl = card("onboardCard")
+        card_f.setObjectName("onboardCard")
+        icon = QLabel()
+        icon.setPixmap(QIcon(str(RESOURCES / "app.ico")).pixmap(52, 52))
+        icon.setAlignment(Qt.AlignCenter)
+        cl.addWidget(icon, 0, Qt.AlignCenter)
+        cl.addWidget(label(title, "sectionTitle"), 0, Qt.AlignCenter)
+        cl.addWidget(label(subtitle, "sectionHint", True), 0, Qt.AlignCenter)
+        row.addWidget(card_f)
+        row.addStretch(1)
+        lay.addLayout(row)
+        lay.addStretch(3)
+        return page, cl, card_f
+
+    def _build_phase_license(self):
+        page, cl, _ = self._onboard_page("فعال‌سازی لایسنس", "کلید یکبارمصرف را وارد کنید تا استفاده از برنامه آغاز شود.")
+        cl.addWidget(label("کلید فعال‌سازی", "muted"))
+        self.license_key_input = field_height(QLineEdit())
+        self.license_key_input.setPlaceholderText("کلید را اینجا وارد کنید…")
+        self.license_key_input.setLayoutDirection(Qt.LeftToRight)
+        self.license_key_input.returnPressed.connect(self.submit_license_onboarding)
+        cl.addWidget(self.license_key_input)
+        self.license_onboard_error = label("", "error", True)
+        self.license_onboard_error.hide()
+        cl.addWidget(self.license_onboard_error)
+        btn_row = QHBoxLayout()
+        self.license_onboard_retry = button("تلاش مجدد")
+        self.license_onboard_retry.clicked.connect(self.run_license_validate)
+        self.license_onboard_submit = button("فعال‌سازی", "primary")
+        self.license_onboard_submit.clicked.connect(self.submit_license_onboarding)
+        btn_row.addWidget(self.license_onboard_retry)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.license_onboard_submit)
+        cl.addLayout(btn_row)
+        self.activate_btn = self.license_onboard_submit
+        self.retry_license_btn = self.license_onboard_retry
+        return page
+
+    def _build_phase_login(self):
+        page, cl, _ = self._onboard_page(
+            "ورود به حساب ایتا",
+            "در مرورگر همان اکانت ایتا را باز کنید؛ پس از اتصال به ناحیه کاربری می‌روید.",
+        )
+        self.login_onboard_accounts = field_height(QComboBox())
+        self.login_onboard_accounts.currentIndexChanged.connect(self.change_login_onboard_account)
+        cl.addWidget(self.login_onboard_accounts)
+        self.login_onboard_banner = label("", "error", True)
+        self.login_onboard_banner.setWordWrap(True)
+        self.login_onboard_banner.hide()
+        cl.addWidget(self.login_onboard_banner)
+        self.login_btn = button("ورود به حساب", "primary")
+        self.login_btn.setMinimumHeight(40)
+        self.login_btn.clicked.connect(self.login)
+        cl.addWidget(self.login_btn, 0, Qt.AlignCenter)
+        self.login_onboard_error = label("", "error", True)
+        self.login_onboard_error.hide()
+        cl.addWidget(self.login_onboard_error)
+        hint = label(
+            "۱) دکمه ورود را بزنید.\n۲) در مرورگر وارد ایتا شوید (همان اکانت لایسنس).\n۳) منتظر بمانید تا اتصال کامل شود.",
+            "sectionHint",
+            True,
+        )
+        cl.addWidget(hint)
+        return page
+
+    def _build_phase_main(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(18, 13, 18, 12)
+        lay.setSpacing(10)
+
+        header, hl = card("header")
+        hl.setContentsMargins(16, 8, 16, 8)
+        header.setMaximumHeight(74)
+        h = QHBoxLayout()
+        h.setSpacing(12)
+        icon = QLabel()
+        icon.setPixmap(QIcon(str(RESOURCES / "app.ico")).pixmap(40, 40))
+        icon.setFixedSize(40, 40)
+        h.addWidget(icon)
+        h.addWidget(label("ارسال‌یار ایتا", "brandTitle"))
+        h.addStretch(1)
+        self.phase = label("آماده", "statusPill")
+        self.phase.setAlignment(Qt.AlignCenter)
+        h.addWidget(self.phase)
+        self.exit_btn = button("خروج")
+        self.exit_btn.clicked.connect(self.close)
+        h.addWidget(self.exit_btn)
+        hl.addLayout(h)
+        lay.addWidget(header)
+
         self.license_banner = label("", "error", True)
         self.license_banner.setWordWrap(True)
         self.license_banner.hide()
-        outer.addWidget(self.license_banner)
+        lay.addWidget(self.license_banner)
 
-        acc,al=card();al.setContentsMargins(16,7,16,7);acc.setMaximumHeight(61)
-        arow=QHBoxLayout();arow.setSpacing(10)
-        arow.addWidget(label("حساب ایتا"));self.accounts=QComboBox();self.accounts.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Fixed)
-        self.accounts.currentIndexChanged.connect(self.change_account);arow.addWidget(self.accounts,1)
-        self.add_account_btn=button("افزودن حساب");self.add_account_btn.clicked.connect(self.add_account);arow.addWidget(self.add_account_btn)
-        self.login_btn=button("ورود به حساب","primary");self.login_btn.clicked.connect(self.login);arow.addWidget(self.login_btn)
-        self.inspect_btn=button("مشاهده حساب");self.inspect_btn.clicked.connect(self.inspect_account);arow.addWidget(self.inspect_btn)
-        al.addLayout(arow);outer.addWidget(acc)
-        scroll=QScrollArea();scroll.setWidgetResizable(True);outer.addWidget(scroll,1)
-        content=QWidget();content.setObjectName("content");scroll.setWidget(content)
-        columns=QHBoxLayout(content);columns.setContentsMargins(0,0,0,0);columns.setSpacing(13)
-        column_a=QVBoxLayout();column_a.setSpacing(12);column_b=QVBoxLayout();column_b.setSpacing(12)
-        columns.addLayout(column_a,11);columns.addLayout(column_b,9)
+        acc, al = card()
+        al.setContentsMargins(16, 7, 16, 7)
+        acc.setMaximumHeight(61)
+        arow = QHBoxLayout()
+        arow.setSpacing(10)
+        arow.addWidget(label("حساب ایتا"))
+        self.accounts = field_height(QComboBox())
+        self.accounts.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.accounts.currentIndexChanged.connect(self.change_account)
+        arow.addWidget(self.accounts, 1)
+        self.add_account_btn = button("افزودن حساب")
+        self.add_account_btn.clicked.connect(self.add_account)
+        arow.addWidget(self.add_account_btn)
+        self.login_btn_main = button("ورود به حساب", "primary")
+        self.login_btn_main.clicked.connect(self.login)
+        arow.addWidget(self.login_btn_main)
+        self.inspect_btn = button("مشاهده حساب")
+        self.inspect_btn.clicked.connect(self.inspect_account)
+        arow.addWidget(self.inspect_btn)
+        al.addLayout(arow)
+        lay.addWidget(acc)
 
-        compose,cl=card();cl.addWidget(label("پیام","sectionTitle"))
-        self.mode_combo=QComboBox();self.mode_combo.addItem("پیام متنی","text");self.mode_combo.addItem("تصویر","image");self.mode_combo.addItem("ویدیو","video");self.mode_combo.addItem("فایل صوتی / ویس","audio");self.mode_combo.setMinimumWidth(142)
-        mode_row=hrow(label("نوع پیام"),self.mode_combo);mode_row.addStretch(1);mode_row.addWidget(label("کلید ارسال"));self.send_key_combo=QComboBox();self.send_key_combo.addItem("Enter", "Enter");self.send_key_combo.addItem("Ctrl + Enter", "Control+Enter");self.send_key_combo.setLayoutDirection(Qt.LeftToRight);self.send_key_combo.setMinimumWidth(112);self.send_key_combo.currentIndexChanged.connect(self.change_send_key);mode_row.addWidget(self.send_key_combo);cl.addLayout(mode_row)
-        self.media_box=QWidget();media_l=QVBoxLayout(self.media_box);media_l.setContentsMargins(0,0,0,0);media_l.setSpacing(7)
-        self.pick_media_btn=button("انتخاب فایل…");self.pick_media_btn.clicked.connect(self.pick_media);self.file_label=label("فایلی انتخاب نشده است","muted",True)
-        media_l.addLayout(hrow(self.pick_media_btn,self.file_label));self.image_preview=QLabel();self.image_preview.setAlignment(Qt.AlignCenter);self.image_preview.setMaximumHeight(135);self.image_preview.hide();media_l.addWidget(self.image_preview)
-        self.media_note=label("فایل به‌صورت خودکار در ایتا پیوست و ارسال می‌شود.","note",True);media_l.addWidget(self.media_note);cl.addWidget(self.media_box);self.media_box.hide();self.mode_combo.currentIndexChanged.connect(self.mode_changed)
-        self.message_label=label("متن پیام");cl.addWidget(self.message_label)
-        self.message=QPlainTextEdit();opt=QTextOption();opt.setAlignment(Qt.AlignRight);opt.setTextDirection(Qt.RightToLeft);self.message.document().setDefaultTextOption(opt);self.message.setPlaceholderText("متن پیام را وارد کنید…");self.message.setMinimumHeight(82);self.message.setMaximumHeight(104);self.message.textChanged.connect(self.text_changed);cl.addWidget(self.message)
-        self.char_count=label("۰ / ۴۰۰۰","muted");cl.addWidget(self.char_count)
+        body = QHBoxLayout()
+        body.setSpacing(13)
+        compose_col = QVBoxLayout()
+        compose_col.setSpacing(12)
+
+        manual, ml = card("manualCard")
+        self.manual_card = manual
+        self.manual_title = label("مرحله ارسال پیوست", "sectionTitle")
+        ml.addWidget(self.manual_title)
+        self.manual_name = label("", None, True)
+        ml.addWidget(self.manual_name)
+        self.manual_attach_status = label("", "note", True)
+        ml.addWidget(self.manual_attach_status)
+        self.manual_instruction = label(
+            "پیش‌نمایش را بررسی کنید؛ سپس در ایتا ارسال کنید و نتیجه را در برنامه ثبت کنید.",
+            "muted",
+            True,
+        )
+        ml.addWidget(self.manual_instruction)
+        self.manual_path = label("", None, True)
+        self.manual_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.manual_path.setLayoutDirection(Qt.LeftToRight)
+        ml.addWidget(self.manual_path)
+        self.copy_path_btn = button("کپی مسیر فایل")
+        self.copy_path_btn.clicked.connect(lambda: self.copy_manual("path"))
+        self.copy_caption_btn = button("کپی کپشن")
+        self.copy_caption_btn.clicked.connect(lambda: self.copy_manual("caption"))
+        ml.addLayout(hrow(self.copy_path_btn, self.copy_caption_btn))
+        self.manual_sent = button("فایل ارسال شد", "primary")
+        self.manual_sent.clicked.connect(lambda: self.manual_result("sent"))
+        self.manual_not = button("ارسال نکردم")
+        self.manual_not.clicked.connect(lambda: self.manual_result("not-sent"))
+        ml.addLayout(hrow(self.manual_sent, self.manual_not))
+        manual.hide()
+        compose_col.addWidget(manual)
+
+        compose, cl = card()
+        cl.addWidget(label("پیام", "sectionTitle"))
+        self.mode_combo = field_height(QComboBox())
+        self.mode_combo.addItem("پیام متنی", "text")
+        self.mode_combo.addItem("تصویر", "image")
+        self.mode_combo.addItem("ویدیو", "video")
+        self.mode_combo.addItem("فایل صوتی / ویس", "audio")
+        self.mode_combo.setMinimumWidth(142)
+        mode_row = hrow(label("نوع پیام"), self.mode_combo)
+        mode_row.addStretch(1)
+        mode_row.addWidget(label("کلید ارسال"))
+        self.send_key_combo = field_height(QComboBox())
+        self.send_key_combo.addItem("Enter", "Enter")
+        self.send_key_combo.addItem("Ctrl + Enter", "Control+Enter")
+        self.send_key_combo.setLayoutDirection(Qt.LeftToRight)
+        self.send_key_combo.setMinimumWidth(112)
+        self.send_key_combo.currentIndexChanged.connect(self.change_send_key)
+        mode_row.addWidget(self.send_key_combo)
+        cl.addLayout(mode_row)
+        self.media_box = QWidget()
+        media_l = QVBoxLayout(self.media_box)
+        media_l.setContentsMargins(0, 0, 0, 0)
+        media_l.setSpacing(7)
+        self.pick_media_btn = button("انتخاب فایل…")
+        self.pick_media_btn.clicked.connect(self.pick_media)
+        self.file_label = label("فایلی انتخاب نشده است", "muted", True)
+        media_l.addLayout(hrow(self.pick_media_btn, self.file_label))
+        self.image_preview = QLabel()
+        self.image_preview.setAlignment(Qt.AlignCenter)
+        self.image_preview.setMaximumHeight(135)
+        self.image_preview.hide()
+        media_l.addWidget(self.image_preview)
+        self.media_note = label("فایل به‌صورت خودکار در ایتا پیوست و ارسال می‌شود.", "note", True)
+        media_l.addWidget(self.media_note)
+        cl.addWidget(self.media_box)
+        self.media_box.hide()
+        self.mode_combo.currentIndexChanged.connect(self.mode_changed)
+        self.message_label = label("متن پیام")
+        cl.addWidget(self.message_label)
+        self.message = QPlainTextEdit()
+        opt = QTextOption()
+        opt.setAlignment(Qt.AlignRight)
+        opt.setTextDirection(Qt.RightToLeft)
+        self.message.document().setDefaultTextOption(opt)
+        self.message.setPlaceholderText("متن پیام را وارد کنید…")
+        self.message.setMinimumHeight(96)
+        self.message.setMaximumHeight(120)
+        self.message.textChanged.connect(self.text_changed)
+        cl.addWidget(self.message)
+        self.char_count = label("۰ / ۴۰۰۰", "muted")
+        cl.addWidget(self.char_count)
         self.opt_out_footer_cb = QCheckBox("افزودن متن لغو به انتهای پیام هنگام ارسال")
         self.opt_out_footer_cb.setChecked(True)
         self.opt_out_footer_cb.toggled.connect(self.apply_opt_out_footer)
         cl.addWidget(self.opt_out_footer_cb)
         self.opt_out_footer_hint = label("", "sectionHint", True)
         cl.addWidget(self.opt_out_footer_hint)
-        column_b.addWidget(compose)
+        compose_col.addWidget(compose)
 
         filter_card, fl = card()
         fl.addWidget(label("فیلتر مخاطب (سراسری)", "sectionTitle"))
-        fl.addWidget(label(
-            f"پیش‌فرض: اگر مخاطب فقط عدد «{DEFAULT_OPT_OUT_TOKEN}» (یا کد دلخواه شما) را در چت بفرستد، دیگر پیام نمی‌گیرد. برای همه روش‌های ارسال اعمال می‌شود.",
-            "sectionHint",
-            True,
-        ))
+        fl.addWidget(
+            label(
+                f"پیش‌فرض: اگر مخاطب فقط عدد «{DEFAULT_OPT_OUT_TOKEN}» (یا کد دلخواه شما) را در چت بفرستد، دیگر پیام نمی‌گیرد.",
+                "sectionHint",
+                True,
+            )
+        )
         opt_row = QHBoxLayout()
         opt_row.setSpacing(8)
         opt_row.addWidget(label("کد لغو"))
-        self.opt_out_input = QLineEdit()
+        self.opt_out_input = field_height(QLineEdit())
         self.opt_out_input.setPlaceholderText(f"پیش‌فرض {DEFAULT_OPT_OUT_TOKEN}")
         self.opt_out_input.setMaximumWidth(112)
         self.opt_out_input.setLayoutDirection(Qt.LeftToRight)
-        self.opt_out_input.setToolTip(
-            "۲ تا ۴ رقم؛ خالی بگذارید = پیش‌فرض «۱۲». Enter یا خروج از فیلد = ذخیره."
-        )
         self.opt_out_input.editingFinished.connect(self.apply_opt_out)
         self.opt_out_input.returnPressed.connect(self.apply_opt_out)
         opt_row.addWidget(self.opt_out_input)
@@ -400,97 +1006,387 @@ class Window(QMainWindow):
         opt_row.addWidget(self.blocked_count)
         opt_row.addStretch(1)
         fl.addLayout(opt_row)
-        column_b.addWidget(filter_card)
+        compose_col.addWidget(filter_card)
+        compose_col.addStretch(1)
 
-        recipients,rl=card();row=QHBoxLayout();row.addWidget(label("گیرندگان پیام","sectionTitle"));row.addStretch(1)
-        self.preview_btn=button("دریافت بازه","primary");self.preview_btn.clicked.connect(self.request_preview);row.addWidget(self.preview_btn);rl.addLayout(row)
-        self.source_hint=label("شماره آغاز و پایان بر اساس ترتیب فهرست شخصی در زمان دریافت است.","sectionHint",True);rl.addWidget(self.source_hint)
-        range_row=QHBoxLayout();range_row.setSpacing(8)
-        self.first=QSpinBox();self.first.setRange(1,MAX_RANGE_END);self.first.setValue(1);self.first.setMinimumWidth(75)
-        self.last=QSpinBox();self.last.setRange(1,MAX_RANGE_END);self.last.setValue(16);self.last.setMinimumWidth(75)
-        range_row.addWidget(label("از شماره"));range_row.addWidget(self.first);range_row.addWidget(label("تا شماره"));range_row.addWidget(self.last);range_row.addStretch(1)
-        self.range_count=label("۱۶ ردیف","muted");range_row.addWidget(self.range_count);rl.addLayout(range_row)
-        self.first.valueChanged.connect(self.range_changed);self.last.valueChanged.connect(self.range_changed)
-        phone_row=QHBoxLayout();phone_row.setSpacing(8)
-        self.phone_sample_btn=button("فایل نمونه (اکسل)")
-        self.phone_sample_btn.clicked.connect(self.open_phone_template)
-        self.phone_import_btn=button("بارگذاری لیست شماره (CSV)")
-        self.phone_import_btn.clicked.connect(self.import_phone_list_csv)
-        phone_row.addWidget(self.phone_sample_btn);phone_row.addWidget(self.phone_import_btn,1)
-        rl.addLayout(phone_row)
-        channel_row=QHBoxLayout();channel_row.setSpacing(8)
-        self.admin_channels_btn=button("دریافت کانال‌های مدیر")
+        center_col = QVBoxLayout()
+        center_col.setSpacing(10)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        center_w = QWidget()
+        center_w.setObjectName("content")
+        center_inner = QVBoxLayout(center_w)
+        center_inner.setContentsMargins(0, 0, 0, 0)
+        center_inner.setSpacing(10)
+
+        self.send_mode_stack = QStackedWidget()
+
+        pg_all = QWidget()
+        pl = QVBoxLayout(pg_all)
+        pl.setContentsMargins(0, 0, 0, 0)
+        all_card, al2 = card()
+        al2.addWidget(label("ارسال به همه پیوی‌ها", "sectionTitle"))
+        al2.addWidget(
+            label(
+                "پیام سمت چپ را بنویسید؛ سپس دکمه ارسال را بزنید. همه گفتگوهای شخصی واجد شرایط، از بالا تا پایین فهرست، ارسال می‌شوند.",
+                "sectionHint",
+                True,
+            )
+        )
+        self.send_all_hint = label("", "note", True)
+        al2.addWidget(self.send_all_hint)
+        pl.addWidget(all_card)
+        pl.addStretch(1)
+        self.send_mode_stack.addWidget(pg_all)
+
+        pg_range = QWidget()
+        rl_range = QVBoxLayout(pg_range)
+        rl_range.setContentsMargins(0, 0, 0, 0)
+        rc, rcl = card()
+        rcl.addWidget(label("بازه گیرندگان", "sectionTitle"))
+        self.source_hint = label(
+            "شماره آغاز و پایان بر اساس ترتیب فهرست شخصی در زمان دریافت است.",
+            "sectionHint",
+            True,
+        )
+        rcl.addWidget(self.source_hint)
+        range_row = QHBoxLayout()
+        range_row.setSpacing(8)
+        self.first = field_height(QSpinBox())
+        self.first.setRange(1, MAX_RANGE_END)
+        self.first.setValue(1)
+        self.first.setMinimumWidth(88)
+        self.last = field_height(QSpinBox())
+        self.last.setRange(1, MAX_RANGE_END)
+        self.last.setValue(16)
+        self.last.setMinimumWidth(88)
+        range_row.addWidget(label("از شماره"))
+        range_row.addWidget(self.first)
+        range_row.addWidget(label("تا شماره"))
+        range_row.addWidget(self.last)
+        range_row.addStretch(1)
+        self.range_count = label("۱۶ ردیف", "muted")
+        range_row.addWidget(self.range_count)
+        rcl.addLayout(range_row)
+        self.first.valueChanged.connect(self.range_changed)
+        self.last.valueChanged.connect(self.range_changed)
+        prow = QHBoxLayout()
+        prow.addStretch(1)
+        self.preview_btn = button("دریافت بازه", "primary")
+        self.preview_btn.clicked.connect(self.request_preview)
+        prow.addWidget(self.preview_btn)
+        rcl.addLayout(prow)
+        rl_range.addWidget(rc)
+        self.send_mode_stack.addWidget(pg_range)
+
+        pg_ch = QWidget()
+        chl = QVBoxLayout(pg_ch)
+        chl.setContentsMargins(0, 0, 0, 0)
+        ch_card, chcl = card()
+        chcl.addWidget(label("اعضای کانال", "sectionTitle"))
+        self.admin_channels_btn = button("دریافت کانال‌های مدیر")
         self.admin_channels_btn.clicked.connect(self.request_admin_channels)
-        channel_row.addWidget(self.admin_channels_btn, 1)
-        rl.addLayout(channel_row)
-        self.channel_hint=label(
-            "تب «مدیر» ایتا: کانال‌ها را تیک بزنید، پیام را بنویسید و همان «شروع ارسال» را بزنید. مسدودی و شاخص لغو (مثلاً ۱۲) رعایت می‌شود.",
+        chcl.addWidget(self.admin_channels_btn)
+        self.channel_hint = label(
+            "تب «مدیر» ایتا: کانال را تیک بزنید و «شروع ارسال» را بزنید. "
+            "محدودیت ایتا: فقط حدود ۱۰۰ مشترک (معمولاً جدیدترین‌ها) در فهرست مدیر دیده می‌شود؛ "
+            "بقیه از این مسیر در دسترس نیستند.",
+            "note",
+            True,
+        )
+        chcl.addWidget(self.channel_hint)
+        chl.addWidget(ch_card)
+        self.send_mode_stack.addWidget(pg_ch)
+
+        pg_phone = QWidget()
+        phl = QVBoxLayout(pg_phone)
+        phl.setContentsMargins(0, 0, 0, 0)
+        ph_card, phcl = card()
+        phcl.addWidget(label("لیست شماره", "sectionTitle"))
+        phone_row = QHBoxLayout()
+        self.phone_sample_btn = button("فایل نمونه (اکسل)")
+        self.phone_sample_btn.clicked.connect(self.open_phone_template)
+        self.phone_import_btn = button("بارگذاری لیست شماره")
+        self.phone_import_btn.clicked.connect(self.import_phone_list_csv)
+        phone_row.addWidget(self.phone_sample_btn)
+        phone_row.addWidget(self.phone_import_btn, 1)
+        phcl.addLayout(phone_row)
+        self.phone_csv_hint = label(
+            "Excel (.xlsx) یا CSV UTF-8 — ستون phone؛ first_name، last_name و index اختیاری.",
             "sectionHint",
             True,
         )
-        rl.addWidget(self.channel_hint)
-        self.phone_csv_hint=label(
-            "فایل Excel (.xlsx) یا CSV UTF-8 — ستون phone؛ first_name، last_name و index (شاخص) اختیاری.",
-            "sectionHint",
-            True,
+        phcl.addWidget(self.phone_csv_hint)
+        self.phone_disclaimer = label(PHONE_LIST_DISCLAIMER, "note", True)
+        phcl.addWidget(self.phone_disclaimer)
+        phl.addWidget(ph_card)
+        self.send_mode_stack.addWidget(pg_phone)
+
+        pg_date = QWidget()
+        dtl = QVBoxLayout(pg_date)
+        dtl.setContentsMargins(0, 0, 0, 0)
+        d_card, dcl = card()
+        dcl.addWidget(label("بازه تاریخ آخرین پیام", "sectionTitle"))
+        dcl.addWidget(
+            label(
+                "فقط گفتگوهای شخصی که تاریخ کنار نام در لیست پیوی (مثل ۱۴۰۴/۰۶/۱۷) "
+                "بین این دو تاریخ شمسی است. برای «امروز/دیروز/ساعت» در صورت نیاز داخل چت هم بررسی می‌شود.",
+                "sectionHint",
+                True,
+            )
         )
-        rl.addWidget(self.phone_csv_hint)
-        self.phone_disclaimer=label(PHONE_LIST_DISCLAIMER,"note",True)
-        self.phone_disclaimer.hide()
-        rl.addWidget(self.phone_disclaimer)
-        search_row=QHBoxLayout();self.search_people=QLineEdit();self.search_people.setPlaceholderText("جست‌وجو در صفحه فعلی…");self.search_people.textChanged.connect(self.filter_people);search_row.addWidget(self.search_people,1)
-        rl.addLayout(search_row)
-        select_row=QHBoxLayout();self.selection_count=label("۰ گیرنده انتخاب شده","sectionHint");select_row.addWidget(self.selection_count,1)
-        self.select_all_btn=button("انتخاب همه");self.select_all_btn.clicked.connect(self.select_all_range);select_row.addWidget(self.select_all_btn)
-        self.clear_selection=button("پاک‌کردن انتخاب");self.clear_selection.clicked.connect(self.unselect_all);select_row.addWidget(self.clear_selection);rl.addLayout(select_row)
-        self.block_selected_btn=button("مسدود کردن انتخاب‌شده");self.block_selected_btn.clicked.connect(self.block_selected)
-        block_sel_row=QHBoxLayout();block_sel_row.addStretch(1);block_sel_row.addWidget(self.block_selected_btn);rl.addLayout(block_sel_row)
-        self.people=QListWidget();self.people.setMinimumHeight(180);self.people.setMaximumHeight(250);self.people.setAlternatingRowColors(True);self.people.itemChanged.connect(self.selection_changed);rl.addWidget(self.people);self.people.hide()
-        self.preview_pager=QWidget();pr=QHBoxLayout(self.preview_pager);pr.setContentsMargins(0,0,0,0)
-        self.preview_prev=button("قبلی");self.preview_next=button("بعدی");self.preview_page_label=label("","muted");self.preview_page_label.setAlignment(Qt.AlignCenter)
-        self.preview_prev.clicked.connect(lambda:self.change_preview_page(-1));self.preview_next.clicked.connect(lambda:self.change_preview_page(1))
-        pr.addWidget(self.preview_prev);pr.addWidget(self.preview_page_label,1);pr.addWidget(self.preview_next);rl.addWidget(self.preview_pager);self.preview_pager.hide()
-        self.empty_hint=label("بازه مورد نظر را وارد کنید و «دریافت بازه» را بزنید.", "empty",True);self.empty_hint.setAlignment(Qt.AlignCenter);rl.addWidget(self.empty_hint)
-        self.review_note=label("بازه بگیرید و انتخاب کنید، یا بدون بازه «ارسال به همه پیوی‌ها» را بزنید.","note",True)
-        rl.addWidget(self.review_note)
-        self.error=label("","error",True);self.error.hide()
-        self.send_all_btn=button("ارسال به همه پیوی‌ها");self.send_all_btn.setMinimumHeight(34);self.send_all_btn.setMinimumWidth(160);self.send_all_btn.clicked.connect(self.send_all)
-        self.send_btn=button("شروع ارسال","primary");self.send_btn.setMinimumHeight(34);self.send_btn.setMinimumWidth(170);self.send_btn.clicked.connect(self.send);column_a.addWidget(recipients)
+        from_row = QHBoxLayout()
+        from_row.setSpacing(8)
+        from_row.addWidget(label("از تاریخ"))
+        self.date_range_from = JalaliDateSelector()
+        from_row.addWidget(self.date_range_from, 1)
+        dcl.addLayout(from_row)
+        to_row = QHBoxLayout()
+        to_row.setSpacing(8)
+        to_row.addWidget(label("تا تاریخ"))
+        self.date_range_to = JalaliDateSelector()
+        to_row.addWidget(self.date_range_to, 1)
+        dcl.addLayout(to_row)
+        today = date.today()
+        self.date_range_from.set_gregorian(today - timedelta(days=14))
+        self.date_range_to.set_gregorian(today)
+        self.date_range_from.value_changed.connect(self.update_controls)
+        self.date_range_to.value_changed.connect(self.update_controls)
+        self.date_range_hint = label("", "muted", True)
+        dcl.addWidget(self.date_range_hint)
+        prow = QHBoxLayout()
+        prow.addStretch(1)
+        self.date_range_preview_btn = button("دریافت گیرندگان", "primary")
+        self.date_range_preview_btn.clicked.connect(self.request_date_range_preview)
+        prow.addWidget(self.date_range_preview_btn)
+        dcl.addLayout(prow)
+        dtl.addWidget(d_card)
+        dtl.addStretch(1)
+        self.send_mode_stack.addWidget(pg_date)
 
-        manual,ml=card("manualCard");self.manual_card=manual;self.manual_title=label("مرحله ارسال پیوست","sectionTitle");ml.addWidget(self.manual_title);self.manual_name=label("",None,True);ml.addWidget(self.manual_name)
-        self.manual_attach_status=label("", "note", True);ml.addWidget(self.manual_attach_status)
-        self.manual_instruction=label("پیش‌نمایش را بررسی کنید؛ سپس در ایتا ارسال کنید و نتیجه را در برنامه ثبت کنید.","muted",True);ml.addWidget(self.manual_instruction)
-        self.manual_path=label("",None,True);self.manual_path.setTextInteractionFlags(Qt.TextSelectableByMouse);self.manual_path.setLayoutDirection(Qt.LeftToRight);ml.addWidget(self.manual_path)
-        self.copy_path_btn=button("کپی مسیر فایل");self.copy_path_btn.clicked.connect(lambda:self.copy_manual("path"));self.copy_caption_btn=button("کپی کپشن");self.copy_caption_btn.clicked.connect(lambda:self.copy_manual("caption"));ml.addLayout(hrow(self.copy_path_btn,self.copy_caption_btn))
-        self.manual_sent=button("فایل ارسال شد","primary");self.manual_sent.clicked.connect(lambda:self.manual_result("sent"));self.manual_not=button("ارسال نکردم");self.manual_not.clicked.connect(lambda:self.manual_result("not-sent"));ml.addLayout(hrow(self.manual_sent,self.manual_not));column_b.insertWidget(0,manual);manual.hide()
+        center_inner.addWidget(self.send_mode_stack)
 
-        status,sl=card();row=QHBoxLayout();row.addWidget(label("وضعیت ارسال","sectionTitle"));row.addStretch(1);self.campaign_status=label("بدون عملیات","statusPill");row.addWidget(self.campaign_status);sl.addLayout(row)
-        metric_row=QHBoxLayout();self.metrics=[]
-        for title,kind in (("گیرنده","total"),("ثبت ارسال","sent"),("در انتظار","pending")):
-            metric=QFrame();metric.setObjectName("metric");metric.setProperty("metric",kind);layout=QVBoxLayout(metric);layout.setContentsMargins(8,9,8,9);layout.setSpacing(1)
-            n=label("۰","metricValue");n.setProperty("metric",kind);n.setAlignment(Qt.AlignCenter);cap=label(title,"metricLabel");cap.setAlignment(Qt.AlignCenter);layout.addWidget(n);layout.addWidget(cap);metric_row.addWidget(metric);self.metrics.append(n)
+        rec_shared, rsl = card()
+        rsl.addWidget(label("فهرست گیرندگان", "sectionTitle"))
+        self.review_note = label("", "note", True)
+        rsl.addWidget(self.review_note)
+        search_row = QHBoxLayout()
+        self.search_people = field_height(QLineEdit())
+        self.search_people.setPlaceholderText("جست‌وجو در صفحه فعلی…")
+        self.search_people.textChanged.connect(self.filter_people)
+        search_row.addWidget(self.search_people, 1)
+        rsl.addLayout(search_row)
+        select_row = QHBoxLayout()
+        self.selection_count = label("۰ گیرنده انتخاب شده", "sectionHint")
+        select_row.addWidget(self.selection_count, 1)
+        self.select_all_btn = button("انتخاب همه")
+        self.select_all_btn.clicked.connect(self.select_all_range)
+        select_row.addWidget(self.select_all_btn)
+        self.clear_selection = button("پاک‌کردن انتخاب")
+        self.clear_selection.clicked.connect(self.unselect_all)
+        select_row.addWidget(self.clear_selection)
+        rsl.addLayout(select_row)
+        self.block_selected_btn = button("مسدود کردن انتخاب‌شده")
+        block_sel_row = QHBoxLayout()
+        block_sel_row.addStretch(1)
+        block_sel_row.addWidget(self.block_selected_btn)
+        rsl.addLayout(block_sel_row)
+        self.people = QListWidget()
+        self.people.setMinimumHeight(160)
+        self.people.setMaximumHeight(220)
+        self.people.setAlternatingRowColors(True)
+        self.people.itemChanged.connect(self.selection_changed)
+        rsl.addWidget(self.people)
+        self.people.hide()
+        self.preview_pager = QWidget()
+        pr = QHBoxLayout(self.preview_pager)
+        pr.setContentsMargins(0, 0, 0, 0)
+        self.preview_prev = button("قبلی")
+        self.preview_next = button("بعدی")
+        self.preview_page_label = label("", "muted")
+        self.preview_page_label.setAlignment(Qt.AlignCenter)
+        self.preview_prev.clicked.connect(lambda: self.change_preview_page(-1))
+        self.preview_next.clicked.connect(lambda: self.change_preview_page(1))
+        pr.addWidget(self.preview_prev)
+        pr.addWidget(self.preview_page_label, 1)
+        pr.addWidget(self.preview_next)
+        rsl.addWidget(self.preview_pager)
+        self.preview_pager.hide()
+        self.empty_hint = label("بازه را مشخص کنید و «دریافت بازه» را بزنید.", "empty", True)
+        self.empty_hint.setAlignment(Qt.AlignCenter)
+        rsl.addWidget(self.empty_hint)
+        self.recipients_shared = rec_shared
+        center_inner.addWidget(rec_shared)
+
+        status, sl = card()
+        row = QHBoxLayout()
+        row.addWidget(label("وضعیت ارسال", "sectionTitle"))
+        row.addStretch(1)
+        self.campaign_status = label("بدون عملیات", "statusPill")
+        row.addWidget(self.campaign_status)
+        sl.addLayout(row)
+        metric_row = QHBoxLayout()
+        self.metrics = []
+        for title, kind in (("گیرنده", "total"), ("ثبت ارسال", "sent"), ("در انتظار", "pending")):
+            metric = QFrame()
+            metric.setObjectName("metric")
+            metric.setProperty("metric", kind)
+            layout = QVBoxLayout(metric)
+            layout.setContentsMargins(8, 9, 8, 9)
+            layout.setSpacing(1)
+            n = label("۰", "metricValue")
+            n.setProperty("metric", kind)
+            n.setAlignment(Qt.AlignCenter)
+            cap = label(title, "metricLabel")
+            cap.setAlignment(Qt.AlignCenter)
+            layout.addWidget(n)
+            layout.addWidget(cap)
+            metric_row.addWidget(metric)
+            self.metrics.append(n)
         sl.addLayout(metric_row)
-        self.progress=QProgressBar();self.progress.setRange(0,100);self.progress.setValue(0);self.progress.setTextVisible(False);sl.addWidget(self.progress)
-        self.progress_text=label("هنوز ارسال آغاز نشده است.","sectionHint");sl.addWidget(self.progress_text)
-        self.status_table=QTableWidget(0,2);self.status_table.setHorizontalHeaderLabels(["مخاطب","وضعیت"]);self.status_table.verticalHeader().hide();self.status_table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch);self.status_table.horizontalHeader().setSectionResizeMode(1,QHeaderView.ResizeToContents);self.status_table.setSelectionBehavior(QAbstractItemView.SelectRows);self.status_table.setSelectionMode(QAbstractItemView.SingleSelection);self.status_table.setEditTriggers(QAbstractItemView.NoEditTriggers);self.status_table.setMinimumHeight(100);self.status_table.setMaximumHeight(160);self.status_table.itemSelectionChanged.connect(self.update_controls);sl.addWidget(self.status_table);self.status_table.hide()
-        self.status_pager=QWidget();sr=QHBoxLayout(self.status_pager);sr.setContentsMargins(0,0,0,0)
-        self.status_prev=button("قبلی");self.status_next=button("بعدی");self.status_unknown=button("نامشخص");self.status_page_label=label("","muted");self.status_page_label.setAlignment(Qt.AlignCenter)
-        self.status_prev.clicked.connect(lambda:self.change_status_page(-1));self.status_next.clicked.connect(lambda:self.change_status_page(1));self.status_unknown.clicked.connect(self.jump_unknown)
-        sr.addWidget(self.status_prev);sr.addWidget(self.status_page_label,1);sr.addWidget(self.status_next);sr.addWidget(self.status_unknown);sl.addWidget(self.status_pager);self.status_pager.hide()
-        self.empty_status=label("هنوز عملیاتی شروع نشده است.","empty",True);self.empty_status.setAlignment(Qt.AlignCenter);sl.addWidget(self.empty_status)
-        self.pause_reason=label("","error",True);self.pause_reason.hide();sl.addWidget(self.pause_reason)
-        self.stop_btn=button("توقف","danger");self.stop_btn.clicked.connect(self.stop)
-        self.resume_btn=button("ادامه پس از رفع مشکل");self.resume_btn.clicked.connect(self.resume);self.resume_btn.hide()
-        self.cancel_btn=button("لغو باقیمانده");self.cancel_btn.clicked.connect(self.cancel);self.cancel_btn.hide()
-        column_b.addWidget(status)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(False)
+        sl.addWidget(self.progress)
+        self.progress_text = label("هنوز ارسال آغاز نشده است.", "sectionHint")
+        sl.addWidget(self.progress_text)
+        self.status_table = QTableWidget(0, 2)
+        self.status_table.setHorizontalHeaderLabels(["مخاطب", "وضعیت"])
+        self.status_table.verticalHeader().hide()
+        self.status_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.status_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.status_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.status_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.status_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.status_table.setMinimumHeight(100)
+        self.status_table.setMaximumHeight(150)
+        self.status_table.itemSelectionChanged.connect(self.update_controls)
+        sl.addWidget(self.status_table)
+        self.status_table.hide()
+        self.status_pager = QWidget()
+        sr = QHBoxLayout(self.status_pager)
+        sr.setContentsMargins(0, 0, 0, 0)
+        self.status_prev = button("قبلی")
+        self.status_next = button("بعدی")
+        self.status_unknown = button("نامشخص")
+        self.status_page_label = label("", "muted")
+        self.status_page_label.setAlignment(Qt.AlignCenter)
+        self.status_prev.clicked.connect(lambda: self.change_status_page(-1))
+        self.status_next.clicked.connect(lambda: self.change_status_page(1))
+        self.status_unknown.clicked.connect(self.jump_unknown)
+        sr.addWidget(self.status_prev)
+        sr.addWidget(self.status_page_label, 1)
+        sr.addWidget(self.status_next)
+        sr.addWidget(self.status_unknown)
+        sl.addWidget(self.status_pager)
+        self.status_pager.hide()
+        self.empty_status = label("هنوز عملیاتی شروع نشده است.", "empty", True)
+        self.empty_status.setAlignment(Qt.AlignCenter)
+        sl.addWidget(self.empty_status)
+        self.pause_reason = label("", "error", True)
+        self.pause_reason.hide()
+        sl.addWidget(self.pause_reason)
+        self.stop_btn = button("توقف", "danger")
+        self.stop_btn.clicked.connect(self.stop)
+        self.resume_btn = button("ادامه پس از رفع مشکل")
+        self.resume_btn.clicked.connect(self.resume)
+        self.resume_btn.hide()
+        self.cancel_btn = button("لغو باقیمانده")
+        self.cancel_btn.clicked.connect(self.cancel)
+        self.cancel_btn.hide()
+        center_inner.addWidget(status)
 
-        report,rep=card();rep.addWidget(label("گزارش عملیات","sectionTitle"));self.log=QPlainTextEdit();opt=QTextOption();opt.setAlignment(Qt.AlignRight);opt.setTextDirection(Qt.RightToLeft);self.log.document().setDefaultTextOption(opt);self.log.setObjectName("log");self.log.setReadOnly(True);self.log.setMinimumHeight(88);self.log.setMaximumHeight(135);self.log.setPlainText("آماده برای دریافت فهرست");rep.addWidget(self.log);column_a.addWidget(report);column_a.addStretch(1);column_b.addStretch(1)
-        footer,fl=card();fl.setContentsMargins(12,7,12,7);fl.addWidget(self.error);fr=QHBoxLayout();self.footer_state=label("ابتدا پیام را بنویسید؛ می‌توانید بازه بگیرید یا مستقیم به همه پیوی‌ها بفرستید.","muted",True);fr.addWidget(self.footer_state,1)
-        self.retry_license_btn=button("تلاش مجدد");self.retry_license_btn.clicked.connect(self.run_license_validate);fr.addWidget(self.retry_license_btn)
-        self.activate_btn=button("فعال‌سازی کلید","primary");self.activate_btn.clicked.connect(self.activate_current_account);fr.addWidget(self.activate_btn)
-        fr.addWidget(self.stop_btn);fr.addWidget(self.cancel_btn);fr.addWidget(self.resume_btn);fr.addWidget(self.send_all_btn);fr.addWidget(self.send_btn);fl.addLayout(fr);outer.addWidget(footer)
+        report, rep = card()
+        rep.addWidget(label("گزارش عملیات", "sectionTitle"))
+        self.log = QPlainTextEdit()
+        opt = QTextOption()
+        opt.setAlignment(Qt.AlignRight)
+        opt.setTextDirection(Qt.RightToLeft)
+        self.log.document().setDefaultTextOption(opt)
+        self.log.setObjectName("log")
+        self.log.setReadOnly(True)
+        self.log.setMinimumHeight(80)
+        self.log.setMaximumHeight(120)
+        self.log.setPlainText("آماده برای دریافت فهرست")
+        rep.addWidget(self.log)
+        center_inner.addWidget(report)
+
+        scroll.setWidget(center_w)
+        center_col.addWidget(scroll, 1)
+
+        nav_col = QVBoxLayout()
+        nav_col.setContentsMargins(0, 0, 0, 0)
+        self.nav_sidebar = QFrame()
+        self.nav_sidebar.setObjectName("navSidebar")
+        nav_inner = QVBoxLayout(self.nav_sidebar)
+        nav_inner.setContentsMargins(14, 16, 14, 14)
+        nav_inner.setSpacing(8)
+        nav_title = label("نوع ارسال", "navTitle")
+        nav_inner.addWidget(nav_title)
+        self.nav_menu = QListWidget()
+        self.nav_menu.setObjectName("navMenu")
+        self.nav_menu.setSpacing(2)
+        self.nav_menu.setMinimumWidth(200)
+        for mode_id, title in SEND_MODES:
+            item = QListWidgetItem(title)
+            item.setData(Qt.UserRole, mode_id)
+            self.nav_menu.addItem(item)
+        self.nav_menu.setCurrentRow(0)
+        self.nav_menu.currentRowChanged.connect(self._on_nav_mode_changed)
+        nav_inner.addWidget(self.nav_menu, 1)
+        nav_col.addWidget(self.nav_sidebar, 1)
+
+        # RTL: اولین ستون راست، آخرین چپ — سایدبار راست، پیام چپ
+        body.addLayout(nav_col, 3)
+        body.addLayout(center_col, 7)
+        body.addLayout(compose_col, 4)
+
+        lay.addLayout(body, 1)
+
+        footer, fl = card()
+        fl.setContentsMargins(12, 7, 12, 7)
+        self.error = label("", "error", True)
+        self.error.hide()
+        fl.addWidget(self.error)
+        fr = QHBoxLayout()
+        self.footer_state = label("ابتدا پیام را بنویسید.", "muted", True)
+        fr.addWidget(self.footer_state, 1)
+        self.main_retry_license_btn = button("تلاش مجدد")
+        self.main_retry_license_btn.clicked.connect(self.run_license_validate)
+        fr.addWidget(self.main_retry_license_btn)
+        self.send_all_btn = button("ارسال به همه پیوی‌ها")
+        self.send_all_btn.setMinimumHeight(36)
+        self.send_all_btn.clicked.connect(self.send_all)
+        self.send_date_range_all_btn = button("ارسال به همه گیرندگان این بازه")
+        self.send_date_range_all_btn.setMinimumHeight(36)
+        self.send_date_range_all_btn.clicked.connect(self.send_date_range_all)
+        self.send_btn = button("شروع ارسال", "primary")
+        self.send_btn.setMinimumHeight(36)
+        self.send_btn.clicked.connect(self.send)
+        fr.addWidget(self.stop_btn)
+        fr.addWidget(self.cancel_btn)
+        fr.addWidget(self.resume_btn)
+        fr.addWidget(self.send_all_btn)
+        fr.addWidget(self.send_date_range_all_btn)
+        fr.addWidget(self.send_btn)
+        fl.addLayout(fr)
+        lay.addWidget(footer)
+
+        self.send_mode_stack.setCurrentIndex(0)
+        return page
 
     def fail(self, message):
+        phase = getattr(self, "_app_phase", "main")
+        if phase == "license":
+            self._fail_license_onboard(message)
+            return
+        if phase == "login":
+            self._fail_login_onboard(message)
+            return
+        if not hasattr(self, "error"):
+            return
         if message in (None, ""):
             self.error.setText("")
             self.error.setVisible(False)
@@ -510,10 +1406,18 @@ class Window(QMainWindow):
         self.refresh()
 
     def reload_accounts(self):
-        self.accounts.blockSignals(True);self.accounts.clear()
-        for r in self.store.list(): self.accounts.addItem(r["name"],r["id"])
-        self.accounts.setCurrentIndex(self.accounts.findData(self.store.current)); self.accounts.blockSignals(False)
-        self.send_key_combo.blockSignals(True);self.send_key_combo.setCurrentIndex(self.send_key_combo.findData(self.store.send_key()));self.send_key_combo.blockSignals(False)
+        if hasattr(self, "accounts"):
+            self.accounts.blockSignals(True)
+            self.accounts.clear()
+            for r in self.store.list():
+                self.accounts.addItem(r["name"], r["id"])
+            self.accounts.setCurrentIndex(self.accounts.findData(self.store.current))
+            self.accounts.blockSignals(False)
+        self._reload_login_onboard_accounts()
+        if hasattr(self, "send_key_combo"):
+            self.send_key_combo.blockSignals(True)
+            self.send_key_combo.setCurrentIndex(self.send_key_combo.findData(self.store.send_key()))
+            self.send_key_combo.blockSignals(False)
 
     def change_send_key(self,index):
         if index < 0:return
@@ -658,6 +1562,8 @@ class Window(QMainWindow):
         )
 
     def import_phone_list_csv(self):
+        if getattr(self, "_app_phase", "main") == "main":
+            self._select_send_mode("phone_list", clear_preview=True)
         if not self.license_allows_operations():
             self.fail("برای بارگذاری، لایسنس و اتصال اینترنت را بررسی کنید.")
             return
@@ -687,6 +1593,39 @@ class Window(QMainWindow):
             self.fail(exc)
         self.refresh()
 
+    def request_date_range_preview(self):
+        if getattr(self, "_app_phase", "main") == "main":
+            self._select_send_mode("by_date", clear_preview=True)
+        if not self.license_allows_operations():
+            self.fail("برای دریافت گیرندگان، لایسنس و اتصال اینترنت را بررسی کنید.")
+            return
+        if self.engine.view(self.preview_page, self.status_page, PAGE_SIZE).get("busy"):
+            return
+        try:
+            start, end = self._parsed_by_date_range()
+        except Exception as exc:
+            self.fail(exc)
+            return
+        self.date_range_hint.setText(
+            f"از {format_jalali_date(start)} تا {format_jalali_date(end)} (شمسی، بر اساس روز محلی سیستم)"
+        )
+        with self.engine.mutex:
+            self.engine.preview = []
+            self.engine.preview_token = None
+            self.engine.preview_source = "personal_date_range"
+        self.preview_token = None
+        self.preview_items = []
+        self.checked_ids.clear()
+        self.preview_page = 0
+        self.rendered_preview_page = None
+        self.render_preview([])
+        self.perform(
+            lambda: self.engine.begin(
+                "دریافت گیرندگان بازه تاریخ",
+                lambda: self.engine.discover_date_range(start, end),
+            )
+        )
+
     def request_preview(self):
         first,last=self.first.value(),self.last.value()
         if not (1<=first<=last<=MAX_RANGE_END and last-first+1<=MAX_RANGE_SIZE):
@@ -697,6 +1636,8 @@ class Window(QMainWindow):
         self.perform(lambda:self.engine.begin("دریافت بازه",lambda:self.engine.discover(first,last)))
 
     def request_admin_channels(self):
+        if getattr(self, "_app_phase", "main") == "main":
+            self._select_send_mode("channel", clear_preview=True)
         if not self.license_allows_operations():
             self.fail("برای دریافت کانال‌ها، لایسنس و اتصال اینترنت را بررسی کنید.")
             return
@@ -819,6 +1760,8 @@ class Window(QMainWindow):
                     item.setToolTip(tip)
                 elif r.get("channel_name"):
                     item.setToolTip("کانال: "+str(r["channel_name"])+" | شناسه: "+str(r["id"]))
+                elif r.get("last_msg_jalali"):
+                    item.setToolTip("آخرین پیام: "+str(r["last_msg_jalali"]))
             self.people.addItem(item)
         self.people.blockSignals(False);self.empty_hint.setVisible(not items);self.people.setVisible(bool(items))
         self.filter_people(self.search_people.text());self.update_controls()
@@ -831,8 +1774,9 @@ class Window(QMainWindow):
         if admin_channels:
             prompt=(
                 f"{fa(len(ids))} کانال انتخاب شده است.\n"
-                "برنامه برای هر کانال همه مشترکین را (با اسکرول) یکی‌یکی باز می‌کند و پیام را ارسال می‌کند.\n"
-                "کسانی که در لیست مسدودی برنامه هستند یا آخرین پیامشان شاخص لغو است، رد می‌شوند.\nادامه می‌دهید؟"
+                f"{EITAA_CHANNEL_SUBSCRIBER_LIMIT_NOTE}\n\n"
+                "برنامه برای هر مشترکِ قابل‌دیدن در فهرست ایتا، پیام خصوصی ارسال می‌کند.\n"
+                "مسدودی برنامه و شاخص لغو (مثلاً ۱۲) رعایت می‌شود.\nادامه می‌دهید؟"
             )
             if QMessageBox.question(self,"شروع ارسال به مشترکین کانال",prompt)!=QMessageBox.Yes:
                 return
@@ -877,6 +1821,53 @@ class Window(QMainWindow):
                  "media_path":str(self.media_file) if self.kind()!="text" and self.media_file else None}
         try:
             self.engine.prepare_walk(payload)
+        except Exception as exc:
+            self.fail(exc)
+        self.refresh()
+
+    def _parsed_by_date_range(self):
+        try:
+            start = self.date_range_from.to_gregorian()
+            end = self.date_range_to.to_gregorian()
+        except ImportError as exc:
+            raise ValueError(
+                "ماژول jdatetime برای تاریخ شمسی در دسترس نیست. در محیط توسعه: pip install jdatetime"
+            ) from exc
+        except ValueError as exc:
+            raise ValueError("تاریخ شمسی انتخاب‌شده نامعتبر است.") from exc
+        if start > end:
+            raise ValueError("تاریخ شروع نباید بعد از تاریخ پایان باشد.")
+        return start, end
+
+    def send_date_range_all(self):
+        has_content = bool(self.media_file) if self.kind() != "text" else bool(self.message.toPlainText().strip())
+        if not has_content:
+            self.fail("ابتدا متن یا رسانهٔ پیام را بنویسید.")
+            return
+        if self.engine.view(self.preview_page, self.status_page, PAGE_SIZE).get("busy"):
+            return
+        try:
+            start, end = self._parsed_by_date_range()
+        except Exception as exc:
+            self.fail(exc)
+            return
+        prompt = (
+            f"پیام به پیوی‌هایی که آخرین پیامشان بین {format_jalali_date(start)} و {format_jalali_date(end)} است ارسال می‌شود.\n"
+            "فهرست شخصی از بالا اسکن می‌شود (بدون «دریافت گیرندگان»).\n"
+            "تاریخ از برچسب ردیف لیست خوانده می‌شود؛ مسدودی و سابقهٔ همین پیام اعمال می‌شود.\nادامه می‌دهید؟"
+        )
+        if QMessageBox.question(self, "ارسال به همه گیرندگان بازه", prompt) != QMessageBox.Yes:
+            return
+        payload = {
+            "reviewed_recipients": True,
+            "date_range_start": start.isoformat(),
+            "date_range_end": end.isoformat(),
+            "message": self.message.toPlainText(),
+            "media_type": self.kind(),
+            "media_path": str(self.media_file) if self.kind() != "text" and self.media_file else None,
+        }
+        try:
+            self.engine.prepare_date_range_walk(payload)
         except Exception as exc:
             self.fail(exc)
         self.refresh()
@@ -991,7 +1982,7 @@ class Window(QMainWindow):
     def resume(self):
         if QMessageBox.question(self,"ادامه عملیات","آیا علت توقف را رفع کرده‌اید و حساب اجازه ارسال دارد؟") == QMessageBox.Yes:self.perform(self.engine.resume)
     def cancel(self):
-        walking=(self.view_cache.get("state") or {}).get("source")=="walk_personal"
+        walking=(self.view_cache.get("state") or {}).get("source") in ("walk_personal", "walk_date_range")
         msg="ارسال به بقیه پیوی‌ها لغو شود؟ ارسال‌های موفق تا اینجا باقی می‌مانند." if walking else "گیرندگان ارسال‌نشده لغو شوند؟"
         if QMessageBox.question(self,"لغو باقیمانده",msg) == QMessageBox.Yes:self.perform(self.engine.cancel)
     def selected_unknown(self):
@@ -1021,7 +2012,7 @@ class Window(QMainWindow):
         done=sent+summary.get("cancelled",0)
         self.progress.setValue(round(done*100/total) if total else 0)
         wr=(state or {}).get("walk_report") or {}
-        if (state or {}).get("source")=="walk_personal":
+        if (state or {}).get("source") in ("walk_personal", "walk_date_range"):
             parts=[f"{fa(sent)} ارسال موفق"]
             if wr.get("last_ok_name"):
                 parts.append("آخرین موفق: "+str(wr["last_ok_name"]))
@@ -1053,81 +2044,199 @@ class Window(QMainWindow):
         self.pause_reason.setText(reason);self.pause_reason.setVisible(bool(reason))
 
     def update_controls(self):
-        if not hasattr(self,"send_btn"):return
-        licensed=self.license_allows_operations()
-        need_activate=self.license.enforce and not licensed and not self.license.offline
-        if hasattr(self,"activate_btn"):
-            self.activate_btn.setVisible(need_activate)
-            self.activate_btn.setEnabled(not self.engine.view(self.preview_page,self.status_page,PAGE_SIZE).get("busy",False))
-        if hasattr(self,"retry_license_btn"):
-            show_retry=self.license.enforce and (self.license.offline or not licensed)
-            self.retry_license_btn.setVisible(show_retry)
-        v=self.view_cache;busy=v.get("busy",False);state=v.get("state") or {};summary=state.get("summary",{})
-        active=bool(summary.get("pending",0) or summary.get("sending",0) or summary.get("unknown",0))
-        unresolved=bool(summary.get("sending",0) or summary.get("unknown",0));has_content=bool(self.media_file) if self.kind()!="text" else bool(self.message.toPlainText().strip());sel=len(self.checked_ids)
-        imported=v.get("preview_source")=="consent_csv"
-        phone_list=v.get("preview_source")=="phone_list"
-        admin_channels=v.get("preview_source")=="admin_channels"
-        channel_active=(state.get("source")=="channel_subscribers")
-        self.selection_count.setText(f"{fa(sel)} انتخاب شده از {fa(v.get('preview_total',0))} ردیف")
-        if admin_channels:
-            self.source_hint.setText("کانال‌های تب مدیر · کانال‌های موردنظر را تیک بزنید.")
-            self.review_note.setText("متن پیام را بنویسید و «شروع ارسال» را بزنید. لیست مشترکین در برنامه نیست؛ مسدودی و شاخص لغو هنگام ارسال اعمال می‌شود.")
-        elif channel_active:
-            self.source_hint.setText("ارسال به مشترکین کانال در جریان یا گزارش‌شده است.")
-            self.review_note.setText("جزئیات هر مشترک در گزارش وضعیت پایین نمایش داده می‌شود.")
-        elif phone_list:
-            self.source_hint.setText("لیست شماره CSV · افزودن مخاطب و ارسال خودکار در ایتا")
-            self.review_note.setText("هشدار مسئولیت را بخوانید. گیرندگان را انتخاب کنید و «شروع ارسال» را بزنید.")
+        if not hasattr(self, "send_btn"):
+            return
+        if getattr(self, "_app_phase", "main") != "main":
+            busy_ob = self.engine.view(self.preview_page, self.status_page, PAGE_SIZE).get("busy", False)
+            if hasattr(self, "license_onboard_submit"):
+                self.license_onboard_submit.setEnabled(not busy_ob)
+            if hasattr(self, "license_key_input"):
+                self.license_key_input.setEnabled(not busy_ob)
+            login_ok = (
+                self.license_allows_operations()
+                or (
+                    self.license.enforce
+                    and not self.license.offline
+                    and self.license.current_state(
+                        self.active_account_id, local_row=self._active_account_row()
+                    )
+                    == "need_bind"
+                )
+            )
+            if hasattr(self, "login_btn"):
+                self.login_btn.setEnabled(login_ok and not busy_ob)
+                lr = self.view_cache.get("login_ready") if hasattr(self, "view_cache") else False
+                self.login_btn.setText("ورود به حساب (ذخیره شده)" if lr else "ورود به حساب")
+            return
+        licensed = self.license_allows_operations()
+        if hasattr(self, "main_retry_license_btn"):
+            show_retry = self.license.enforce and (self.license.offline or not licensed)
+            self.main_retry_license_btn.setVisible(show_retry)
+        v = self.view_cache
+        busy = v.get("busy", False)
+        if hasattr(self, "nav_menu"):
+            self.nav_menu.setEnabled(not busy)
+        if hasattr(self, "nav_sidebar"):
+            tip = "در حال عملیات در مرورگر ایتا…" if busy else ""
+            self.nav_sidebar.setToolTip(tip)
+        state = v.get("state") or {}
+        summary = state.get("summary", {})
+        active = bool(summary.get("pending", 0) or summary.get("sending", 0) or summary.get("unknown", 0))
+        unresolved = bool(summary.get("sending", 0) or summary.get("unknown", 0))
+        has_content = bool(self.media_file) if self.kind() != "text" else bool(self.message.toPlainText().strip())
+        sel = len(self.checked_ids)
+        imported = v.get("preview_source") == "consent_csv"
+        phone_list = v.get("preview_source") == "phone_list"
+        admin_channels = v.get("preview_source") == "admin_channels"
+        date_range = v.get("preview_source") == "personal_date_range"
+        channel_active = state.get("source") == "channel_subscribers"
+        mode = getattr(self, "current_send_mode", "send_all")
+        self.selection_count.setText(f"{fa(sel)} انتخاب شده از {fa(v.get('preview_total', 0))} ردیف")
+        list_mode = mode in ("range", "channel", "phone_list", "by_date")
+        self.recipients_shared.setVisible(list_mode or bool(v.get("preview_token")) or channel_active)
+        if mode == "by_date":
+            self.empty_hint.setText(
+                "بازه شمسی را وارد کنید؛ می‌توانید مستقیم «ارسال به همه گیرندگان این بازه» را بزنید "
+                "یا برای انتخاب دستی «دریافت گیرندگان»."
+            )
+        elif mode == "range":
+            self.empty_hint.setText("بازه را مشخص کنید و «دریافت بازه» را بزنید.")
+        self.empty_hint.setVisible(
+            (mode == "range" or mode == "by_date") and not v.get("preview_token") and not channel_active
+        )
+        if mode == "channel" or admin_channels:
+            self.review_note.setText(
+                "کانال‌های موردنظر را تیک بزنید و «شروع ارسال» را بزنید."
+                if not channel_active
+                else "ارسال به مشترکین در جریان است؛ جزئیات در جدول وضعیت است."
+            )
+        elif mode == "phone_list" or phone_list:
+            self.review_note.setText("گیرندگان را انتخاب کنید و «شروع ارسال» را بزنید.")
+        elif mode == "range":
+            self.review_note.setText("بازه را بگیرید، گیرندگان را انتخاب کنید و «شروع ارسال» را بزنید.")
+        elif mode == "by_date" or date_range:
+            self.review_note.setText(
+                "«ارسال به همه گیرندگان این بازه» بدون دریافت لیست؛ یا گیرندگان را دریافت کنید و دستی ارسال کنید."
+            )
         elif imported:
-            self.source_hint.setText("فهرست محلی رضایت‌داده · ارسال خودکار")
-            self.review_note.setText("رضایت فعال را پیش از ارسال بررسی کنید. پیام‌ها به‌صورت خودکار ارسال می‌شوند.")
+            self.review_note.setText("رضایت فعال را پیش از ارسال بررسی کنید.")
         else:
-            self.source_hint.setText("شماره آغاز و پایان بر اساس ترتیب فهرست شخصی در زمان دریافت است.")
-            self.review_note.setText("بازه بگیرید و انتخاب کنید، یا بدون بازه «ارسال به همه پیوی‌ها» را بزنید.")
-        self.phone_disclaimer.setVisible(phone_list)
-        self.send_btn.setText("شروع ارسال")
-        walking=(state.get("source")=="walk_personal")
-        self.footer_state.setText((f"{fa(sel)} گیرنده منتخب · ارسال خودکار") if sel else ("پیام آماده است؛ بازه بگیرید یا به همه پیوی‌ها بفرستید." if has_content else "ابتدا پیام را مشخص کنید."))
-        range_ok=1<=self.first.value()<=self.last.value()<=MAX_RANGE_END and self.last.value()-self.first.value()+1<=MAX_RANGE_SIZE
-        paused=state.get("paused",False)
+            self.review_note.setText("")
+        self.phone_disclaimer.setVisible(mode == "phone_list" or phone_list)
+        walking = state.get("source") in ("walk_personal", "walk_date_range")
+        by_date_ok = False
+        if mode == "by_date" and hasattr(self, "date_range_from"):
+            try:
+                self._parsed_by_date_range()
+                by_date_ok = True
+            except Exception:
+                by_date_ok = False
+        range_ok = (
+            1 <= self.first.value() <= self.last.value() <= MAX_RANGE_END
+            and self.last.value() - self.first.value() + 1 <= MAX_RANGE_SIZE
+        )
+        paused = state.get("paused", False)
         has_queue = walking or bool(summary.get("pending", 0)) or bool(summary.get("unknown", 0))
         show_resume = paused and has_queue and not unresolved
         show_cancel = paused and has_queue and not summary.get("sending", 0)
+        mode_send = mode in ("range", "channel", "phone_list", "by_date")
+        self.send_all_btn.setVisible(mode == "send_all")
+        self.send_date_range_all_btn.setVisible(mode == "by_date")
+        self.send_btn.setVisible(mode_send or channel_active or imported)
         self.send_btn.setEnabled(
-            licensed and not busy and not active and bool(v.get("preview_token")) and has_content and sel >= 1
-            and (admin_channels or imported or phone_list or sel <= MAX_RECIPIENTS)
-        )
-        self.phone_import_btn.setEnabled(licensed and not busy)
-        self.phone_sample_btn.setEnabled(not busy)
-        if hasattr(self, "admin_channels_btn"):
-            self.admin_channels_btn.setEnabled(licensed and not busy and not active)
-        self.send_all_btn.setEnabled(licensed and not busy and not active and has_content and not admin_channels)
-        self.login_btn.setEnabled(
             licensed
-            or (
-                self.license.enforce
-                and not self.license.offline
-                and self.license.current_state(
-                    self.active_account_id, local_row=self._active_account_row()
-                )
-                == "need_bind"
-            )
+            and not busy
+            and not active
+            and bool(v.get("preview_token"))
+            and has_content
+            and sel >= 1
+            and (admin_channels or imported or phone_list or date_range or sel <= MAX_RECIPIENTS)
+            and mode_send
         )
-        self.inspect_btn.setEnabled(licensed and not busy);self.preview_btn.setEnabled(licensed and not busy and not active and range_ok);self.stop_btn.setEnabled(busy)
-        self.resume_btn.setVisible(show_resume);self.resume_btn.setEnabled(show_resume and not busy)
-        self.cancel_btn.setVisible(show_cancel);self.cancel_btn.setEnabled(show_cancel and not busy)
+        self.send_all_btn.setEnabled(licensed and not busy and not active and has_content and mode == "send_all")
+        self.send_date_range_all_btn.setEnabled(
+            licensed
+            and not busy
+            and not active
+            and has_content
+            and mode == "by_date"
+            and by_date_ok
+        )
         if paused:
             self.footer_state.setText(
                 "ارسال متوقف شد؛ همان پیام: «ادامه» · پیام جدید: «لغو باقیمانده»"
                 + (" (چند لحظه صبر کنید…)" if busy else "")
             )
-        self.accounts.setEnabled(not busy);self.add_account_btn.setEnabled(licensed and not busy and not self.license.offline);self.send_key_combo.setEnabled(licensed and not busy)
-        for w in (self.mode_combo,self.pick_media_btn,self.message,self.first,self.last,self.people,self.clear_selection,self.search_people):w.setEnabled(licensed and not busy and not active)
-        self.select_all_btn.setEnabled(not busy and not active and bool(v.get("preview_token")) and v.get("preview_total",0)>0)
-        blocked_n=len(v.get("blocked_ids") or [])
+        elif mode == "send_all":
+            self.footer_state.setText(
+                "پیام را بنویسید و «ارسال به همه پیوی‌ها» را بزنید."
+                if has_content
+                else "ابتدا متن یا رسانهٔ پیام را مشخص کنید."
+            )
+        elif mode == "by_date":
+            if not by_date_ok:
+                self.footer_state.setText("بازهٔ شمسی را با منوهای روز، ماه و سال تنظیم کنید (شروع قبل از پایان).")
+            elif has_content:
+                self.footer_state.setText(
+                    "«ارسال به همه گیرندگان این بازه» بدون دریافت لیست؛ یا «دریافت گیرندگان» برای انتخاب دستی."
+                )
+            else:
+                self.footer_state.setText("ابتدا پیام را بنویسید.")
+        elif sel:
+            self.footer_state.setText(f"{fa(sel)} گیرنده منتخب · آماده ارسال")
+        elif has_content:
+            self.footer_state.setText("گیرندگان را مشخص کنید.")
+        else:
+            self.footer_state.setText("ابتدا پیام را بنویسید.")
+        self.preview_btn.setEnabled(licensed and not busy and not active and range_ok and mode == "range")
+        if hasattr(self, "date_range_preview_btn"):
+            self.date_range_preview_btn.setEnabled(
+                licensed and not busy and not active and mode == "by_date" and by_date_ok
+            )
+        if hasattr(self, "date_range_from"):
+            for w in (self.date_range_from, self.date_range_to):
+                w.setEnabled(licensed and not busy and not active and mode == "by_date")
+        self.phone_import_btn.setEnabled(licensed and not busy and mode == "phone_list")
+        self.phone_sample_btn.setEnabled(not busy and mode == "phone_list")
+        self.admin_channels_btn.setEnabled(licensed and not busy and not active and mode == "channel")
+        login_enabled = licensed or (
+            self.license.enforce
+            and not self.license.offline
+            and self.license.current_state(self.active_account_id, local_row=self._active_account_row())
+            == "need_bind"
+        )
+        login_label = "ورود به حساب (ذخیره شده)" if v.get("login_ready") else "ورود به حساب"
+        for attr in ("login_btn_main",):
+            btn = getattr(self, attr, None)
+            if btn:
+                btn.setEnabled(login_enabled and not busy)
+                btn.setText(login_label)
+        self.inspect_btn.setEnabled(licensed and not busy)
+        self.stop_btn.setEnabled(busy)
+        self.resume_btn.setVisible(show_resume)
+        self.resume_btn.setEnabled(show_resume and not busy)
+        self.cancel_btn.setVisible(show_cancel)
+        self.cancel_btn.setEnabled(show_cancel and not busy)
+        self.accounts.setEnabled(not busy)
+        self.add_account_btn.setEnabled(licensed and not busy and not self.license.offline)
+        self.send_key_combo.setEnabled(licensed and not busy)
+        for w in (
+            self.mode_combo,
+            self.pick_media_btn,
+            self.message,
+            self.first,
+            self.last,
+            self.people,
+            self.clear_selection,
+            self.search_people,
+        ):
+            w.setEnabled(licensed and not busy and not active)
+        self.select_all_btn.setEnabled(
+            not busy and not active and bool(v.get("preview_token")) and v.get("preview_total", 0) > 0
+        )
+        blocked_n = len(v.get("blocked_ids") or [])
         self.blocked_count.setText(f"{fa(blocked_n)} مسدود")
-        tok=v.get("opt_out_token") or ""
+        tok = v.get("opt_out_token") or ""
         if hasattr(self, "opt_out_input") and not self.opt_out_input.hasFocus():
             shown = self.opt_out_input.text().strip()
             if shown != tok:
@@ -1141,19 +2250,27 @@ class Window(QMainWindow):
                 self.opt_out_footer_cb.setChecked(want)
                 self.opt_out_footer_cb.blockSignals(False)
                 self.update_opt_out_footer_hint()
-        self.block_selected_btn.setEnabled(not busy and not active and bool(v.get("preview_token")) and len(self.checked_ids)>0)
+        self.block_selected_btn.setEnabled(
+            not busy and not active and bool(v.get("preview_token")) and len(self.checked_ids) > 0
+        )
         self.blocked_list_btn.setEnabled(not busy)
         self.opt_out_input.setEnabled(not busy)
         if hasattr(self, "opt_out_footer_cb"):
             self.opt_out_footer_cb.setEnabled(not busy)
-        pp=v.get("preview_page",0);pn=v.get("preview_pages",1)
-        self.preview_pager.setVisible(pn>1 and bool(v.get("preview_token")));self.preview_page_label.setText(f"صفحه {fa(pp+1)} از {fa(pn)}")
-        self.preview_prev.setEnabled(not busy and not active and pp>0);self.preview_next.setEnabled(not busy and not active and pp+1<pn)
-        sp=state.get("page",0);sn=state.get("pages",1)
-        self.status_pager.setVisible(sn>1 or bool(summary.get("unknown",0)));self.status_page_label.setText(f"صفحه {fa(sp+1)} از {fa(sn)}")
-        self.status_prev.setEnabled(sp>0);self.status_next.setEnabled(sp+1<sn)
-        self.status_unknown.setVisible(bool(summary.get("unknown",0)));self.status_unknown.setEnabled(state.get("unknown_page") is not None)
-        self.login_btn.setText("ورود به حساب (ذخیره شده)" if v.get("login_ready") else "ورود به حساب")
+        pp = v.get("preview_page", 0)
+        pn = v.get("preview_pages", 1)
+        self.preview_pager.setVisible(pn > 1 and bool(v.get("preview_token")))
+        self.preview_page_label.setText(f"صفحه {fa(pp + 1)} از {fa(pn)}")
+        self.preview_prev.setEnabled(not busy and not active and pp > 0)
+        self.preview_next.setEnabled(not busy and not active and pp + 1 < pn)
+        sp = state.get("page", 0)
+        sn = state.get("pages", 1)
+        self.status_pager.setVisible(sn > 1 or bool(summary.get("unknown", 0)))
+        self.status_page_label.setText(f"صفحه {fa(sp + 1)} از {fa(sn)}")
+        self.status_prev.setEnabled(sp > 0)
+        self.status_next.setEnabled(sp + 1 < sn)
+        self.status_unknown.setVisible(bool(summary.get("unknown", 0)))
+        self.status_unknown.setEnabled(state.get("unknown_page") is not None)
 
     def refresh(self):
         self.view_cache=self.engine.view(self.preview_page,self.status_page,PAGE_SIZE);v=self.view_cache
@@ -1182,10 +2299,13 @@ class Window(QMainWindow):
             self.copy_path_btn.setVisible(not text_review and not consent_review);self.copy_caption_btn.setVisible(not text_review and not consent_review);self.copy_caption_btn.setEnabled(bool(manual.get("caption")))
             self.manual_sent.setText("تأیید رضایت و آماده‌سازی" if consent_review else "پیام ارسال شد" if text_review else "فایل ارسال شد")
             self.manual_not.setText("رد و ادامه" if consent_review else "ارسال نکردم")
+        self._set_nav_mode_from_preview()
+        self._apply_app_phase()
         self.update_license_banner()
         self.update_license_action_hint()
         self.update_controls()
-        if self.close_when_idle and not v.get("busy"):self.close()
+        if self.close_when_idle and not v.get("busy"):
+            self.close()
 
     def closeEvent(self,event):
         if self.engine.view(self.preview_page,self.status_page,PAGE_SIZE).get("busy"):
@@ -1196,21 +2316,32 @@ class Window(QMainWindow):
         self.timer.stop();event.accept()
 
 
+def _resolve_ui_font_family() -> str:
+    for filename in UI_FONT_FILES:
+        path = RESOURCES / "fonts" / filename
+        if path.is_file():
+            QFontDatabase.addApplicationFont(str(path))
+    families = set(QFontDatabase().families())
+    for candidate in SYSTEM_UI_FONT_CANDIDATES:
+        if candidate in families:
+            return candidate
+    if UI_FONT_FAMILY in families:
+        return UI_FONT_FAMILY
+    for fam in families:
+        if fam.startswith("Vazirmatn"):
+            return fam
+    return "Tahoma"
+
+
 def make_app():
     app=QApplication(sys.argv[:1])
     app.setApplicationName("EitaaSender Desktop")
     app.setLayoutDirection(Qt.RightToLeft)
-    # Application-private OFL fonts: no changes to Windows' system fonts.
-    family=None
-    for filename in ("NotoSansArabic-Regular.ttf","NotoSansArabic-Bold.ttf"):
-        path=RESOURCES/"fonts"/filename
-        if path.is_file():
-            fid=QFontDatabase.addApplicationFont(str(path))
-            if fid>=0:
-                families=QFontDatabase.applicationFontFamilies(fid)
-                if families and family is None:family=families[0]
-    font=QFont(family or "Tahoma")
+    family = _resolve_ui_font_family()
+    font = QFont(family)
     font.setPixelSize(14)
+    if QT_API == "PySide6" and (family == UI_FONT_FAMILY or family.startswith("Vazirmatn")):
+        font.setHintingPreference(QFont.PreferFullHinting)
     app.setFont(font)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
