@@ -79,6 +79,12 @@ SUBSCRIBER_CHAT_LIST = (
 )
 SUBSCRIBER_CHAT_ROW = f"{SUBSCRIBER_CHAT_LIST} a.chatlist-chat[data-peer-id]"
 CHAT_LIST = 'ul[aria-label="Chats: شخصی"]:visible'
+CHAT_LIST_FALLBACKS = (
+    'ul[aria-label="Chats: شخصی"]:visible',
+    'ul.chatlist[aria-label*="شخصی"]:visible',
+    '#column-left ul.chatlist.virtual-chatlist:visible',
+    '#column-left ul.chatlist:visible',
+)
 ADMIN_CHAT_LIST = (
     'ul.chatlist.virtual-chatlist[aria-label*="Chats: مدیر"]:visible, '
     'ul.chatlist[aria-label*="مدیر"]:visible'
@@ -155,8 +161,20 @@ LIST_ROWS_JS = r"""ul => {
         .filter(el => el.getBoundingClientRect().height>0)
         .map(el => {
             const id=el.dataset.peerId;
-            const name=el.querySelector('.peer-title')?.innerText?.trim()||'';
+            const rowName = () => {
+                const sels = ['.peer-title', '.user-title .peer-title', '.dialog-title .peer-title', '.row-title .peer-title'];
+                for (const sel of sels) {
+                    const t = el.querySelector(sel);
+                    const n = (t?.innerText || t?.textContent || '').replace(/\\u200c/g, '').trim();
+                    if (n) return n;
+                }
+                const labelled = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)[0];
+                const node = labelled && document.getElementById(labelled);
+                return (node?.innerText || node?.textContent || '').replace(/\\u200c/g, '').trim();
+            };
+            let name = rowName();
             const text=(el.innerText||'').replace(/\u200c/g,'');
+            if (!name && /^\\d+$/.test(id)) name = 'مخاطب ' + id;
             const deleted=/deleted\\s*account|account\\s*deleted|حساب\\s*حذف|کاربر\\s*حذف|حذف[\\s-]*شده/i.test(text)||/حساب\\s*حذف|حذف[\\s-]*شده/i.test(name);
             const eligible=Boolean(name && /^\\d+$/.test(id) && !deleted && name !== 'ایتا' &&
                 name !== 'پیام‌های ذخیره شده' && name !== 'پیام های ذخیره شده' &&
@@ -178,6 +196,113 @@ LIST_ROWS_JS = r"""ul => {
         })
         .filter(p=>/^-?\d+$/.test(p.id))
         .sort((a,b)=>a.pos-b.pos);
+}"""
+PERSONAL_LIST_ROWS_PAGE_JS = r"""() => {
+    const userPeer = (id) => /^[1-9]\d*$/.test(String(id || ''));
+    const rowName = (el) => {
+        const sels = [
+            '.peer-title', '.user-title .peer-title', '.dialog-title .peer-title',
+            '.row-title .peer-title', '.chat-title', '.title'
+        ];
+        for (const sel of sels) {
+            const t = el.querySelector(sel);
+            const n = (t?.innerText || t?.textContent || '').replace(/\u200c/g, '').trim();
+            if (n) return n;
+        }
+        const labelled = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)[0];
+        const node = labelled && document.getElementById(labelled);
+        return (node?.innerText || node?.textContent || '').replace(/\u200c/g, '').trim();
+    };
+    const findUl = () => {
+        let best = null, bestN = 0;
+        const candidates = document.querySelectorAll(
+            '#column-left ul.chatlist, ul.chatlist.virtual-chatlist, ul.chatlist[role="list"]'
+        );
+        for (const ul of candidates) {
+            const lab = (ul.getAttribute('aria-label') || '').toLowerCase();
+            if (lab.includes('مدیر') || lab.includes('admin')) continue;
+            const r = ul.getBoundingClientRect();
+            if (r.width < 16 || r.height < 32) continue;
+            const n = [...ul.querySelectorAll('a.chatlist-chat[data-peer-id]')]
+                .filter((el) => userPeer(el.getAttribute('data-peer-id'))).length;
+            if (n > bestN) { bestN = n; best = ul; }
+        }
+        return best;
+    };
+    const ul = findUl();
+    if (!ul) return [];
+    const top = ul.getBoundingClientRect().top;
+    return [...ul.querySelectorAll('a.chatlist-chat[data-peer-id]')]
+        .filter((el) => el.getBoundingClientRect().height > 0)
+        .map((el) => {
+            const id = el.getAttribute('data-peer-id') || '';
+            let name = rowName(el);
+            const text = (el.innerText || '').replace(/\u200c/g, '');
+            const deleted = /deleted\s*account|account\s*deleted|حساب\s*حذف|کاربر\s*حذف|حذف[\s-]*شده/i.test(text)
+                || /حساب\s*حذف|حذف[\s-]*شده/i.test(name);
+            if (!name && userPeer(id)) name = 'مخاطب ' + id;
+            const eligible = Boolean(
+                userPeer(id) && name && !deleted && name !== 'ایتا'
+                && name !== 'پیام‌های ذخیره شده' && name !== 'پیام های ذخیره شده'
+                && !text.includes('تبلیغات') && !text.includes('پیامهای ذخیره شده')
+            );
+            const pickTime = () => {
+                const nodes = el.querySelectorAll(
+                    '.dialog-title-details .message-time .i18n, .dialog-title-details .message-time, '
+                    + '.row-title-right-secondary .message-time, .row-time, .message-time, time'
+                );
+                for (const node of nodes) {
+                    const t = (node.innerText || node.textContent || node.getAttribute('datetime') || '')
+                        .replace(/\u200c/g, '').trim();
+                    if (t) return t;
+                }
+                return '';
+            };
+            return {
+                id, name, eligible,
+                pos: Math.round(el.getBoundingClientRect().top - top),
+                rowTime: pickTime(),
+            };
+        })
+        .filter((p) => userPeer(p.id))
+        .sort((a, b) => a.pos - b.pos);
+}"""
+PERSONAL_CHAT_SCROLL_PAGE_JS = r"""(options) => {
+    const userPeer = (id) => /^[1-9]\d*$/.test(String(id || ''));
+    let best = null, bestN = 0;
+    for (const ul of document.querySelectorAll(
+        '#column-left ul.chatlist, ul.chatlist.virtual-chatlist, ul.chatlist[role="list"]'
+    )) {
+        const lab = (ul.getAttribute('aria-label') || '').toLowerCase();
+        if (lab.includes('مدیر') || lab.includes('admin')) continue;
+        const r = ul.getBoundingClientRect();
+        if (r.width < 16 || r.height < 32) continue;
+        const n = [...ul.querySelectorAll('a.chatlist-chat[data-peer-id]')]
+            .filter((el) => userPeer(el.getAttribute('data-peer-id'))).length;
+        if (n > bestN) { bestN = n; best = ul; }
+    }
+    if (!best) return null;
+    let e = best, fallback = null, scroller = null;
+    while (e && e !== document.documentElement) {
+        if (e.clientHeight > 0 && /auto|scroll|overlay/.test(getComputedStyle(e).overflowY)) {
+            if (!fallback) fallback = e;
+            if (e.scrollHeight > e.clientHeight + 1) { scroller = e; break; }
+        }
+        e = e.parentElement;
+    }
+    scroller = scroller || fallback;
+    if (!scroller) return null;
+    const prev = scroller.scrollTop;
+    const maximum = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    let next = prev;
+    const mode = (options && options.mode) || 'advance';
+    if (mode === 'top') next = 0;
+    else if (mode === 'seek') next = Math.max(0, Math.min(maximum, options.target));
+    else if (mode === 'advance') {
+        next = Math.min(maximum, prev + Math.max(1, scroller.clientHeight * (options.stride || 0.55)));
+    }
+    if (next !== prev) scroller.scrollTo({ top: next, behavior: 'instant' });
+    return { before: prev, after: scroller.scrollTop, max: maximum };
 }"""
 ADMIN_LIST_ROWS_JS = r"""ul => {
     const top = ul.getBoundingClientRect().top;
@@ -1591,6 +1716,67 @@ class Application:
         page.wait_for_timeout(280)
         self.check(page, network)
 
+    def _resolve_personal_chats(self, page):
+        for sel in CHAT_LIST_FALLBACKS:
+            loc = page.locator(sel)
+            if loc.count() >= 1:
+                return loc.first
+        return page.locator(CHAT_LIST).first
+
+    def personal_list_rows(self, page) -> list:
+        try:
+            return page.evaluate(PERSONAL_LIST_ROWS_PAGE_JS) or []
+        except Exception:
+            return []
+
+    def _personal_list_batch(self, page, chats) -> list:
+        """Read visible chat rows; prefer classic ul+LIST_ROWS (worked before), then page fallback."""
+        try:
+            if chats.count():
+                rows = chats.evaluate(LIST_ROWS_JS) or []
+                if rows:
+                    return rows
+        except Exception:
+            pass
+        return self.personal_list_rows(page)
+
+    def personal_chat_list_scroll(self, page, *, mode="advance", stride=0.55, target=None):
+        opts = {"mode": mode, "stride": stride}
+        if target is not None:
+            opts["target"] = target
+        try:
+            return page.evaluate(PERSONAL_CHAT_SCROLL_PAGE_JS, opts)
+        except Exception:
+            return None
+
+    def _personal_chat_scroll(self, page, chats, *, mode="advance", stride=0.55, target=None):
+        arg = {"mode": mode, "stride": stride}
+        if target is not None:
+            arg["target"] = target
+        try:
+            if chats.count():
+                offset = chats.evaluate(CHAT_LIST_SCROLL_JS, arg=arg)
+                if offset is not None:
+                    return offset
+        except Exception:
+            pass
+        return self.personal_chat_list_scroll(page, mode=mode, stride=stride, target=target)
+
+    def _log_personal_list_diag(self, page):
+        try:
+            diag = page.evaluate(
+                r"""() => [...document.querySelectorAll('#column-left ul.chatlist')].map((u) => ({
+                    aria: u.getAttribute('aria-label'),
+                    total: u.querySelectorAll('a.chatlist-chat').length,
+                    users: [...u.querySelectorAll('a.chatlist-chat[data-peer-id]')].filter(
+                        (e) => /^[1-9]\d*$/.test(e.getAttribute('data-peer-id') || '')
+                    ).length,
+                }))"""
+            )
+            self.log("اشکال‌یابی فهرست چپ: " + json.dumps(diag, ensure_ascii=False))
+        except Exception as exc:
+            self.log("اشکال‌یابی فهرست: " + str(exc)[:120])
+
     def _collect_all_personal_chats(self, page, network):
         """Scroll personal tab and return {peer_id: {id,name,rowTime,...}}."""
         chats = self.ensure_personal_tab(page, network)
@@ -1598,15 +1784,17 @@ class Application:
         collected = {}
         idle_since = None
         restarted = False
-        for _ in range(2500):
+        for step in range(2500):
             self.check(page, network)
             chats = self.ensure_personal_tab(page, network, wait_list=False)
-            batch = chats.evaluate(LIST_ROWS_JS) or []
+            batch = self._personal_list_batch(page, chats)
+            if step == 0 and not batch:
+                self._log_personal_list_diag(page)
             before = len(collected)
             for row in batch:
                 if row.get("eligible") and row.get("id"):
                     collected.setdefault(row["id"], row)
-            offset = chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "advance", "stride": 0.55})
+            offset = self._personal_chat_scroll(page, chats, mode="advance", stride=0.55)
             moved = offset is not None and offset["after"] > offset["before"] + 0.5
             if moved or len(collected) > before:
                 idle_since = None
@@ -1624,14 +1812,16 @@ class Application:
                 page.wait_for_timeout(350)
                 continue
             break
+        if not collected:
+            self._log_personal_list_diag(page)
         return collected, chats
 
     def _personal_chat_list_scroll_top(self, page, chats, *, hard: bool = False):
         """Reset virtual chat list to newest-first (تا); repeat if DOM was still settling."""
         for attempt in range(3 if hard else 2):
-            chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
+            self._personal_chat_scroll(page, chats, mode="top")
             page.wait_for_timeout(420 if attempt else 280)
-            measured = chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "measure"})
+            measured = self._personal_chat_scroll(page, chats, mode="top")
             if measured and measured.get("after", 1) <= 1:
                 return
         self.log("فهرست شخصی به بالا برگردانده شد.")
@@ -1760,6 +1950,11 @@ class Application:
                 f"فهرست شخصی: {len(collected)} گفتگو. "
                 f"بررسی تاریخ آخرین پیام برای بازه {range_label}…"
             )
+            if not collected:
+                raise RuntimeError(
+                    "فهرست شخصی ایتا خالی خوانده شد (۰ گفتگو). تب «شخصی» را در همان پنجرهٔ کروم "
+                    "ببینید؛ اگر گفتگو دارید یک‌بار F5 بزنید و دوباره «دریافت گیرندگان» را بزنید."
+                )
             matched, skipped_no_ts = self._match_personal_chats_for_date_range(
                 page, network, collected, start_date, end_date
             )
@@ -1776,7 +1971,8 @@ class Application:
                         f"{n or '?'}={t or '—'}" for n, t in samples
                     ))
                 raise RuntimeError(
-                    f"هیچ گفتگویی با آخرین پیام در بازه {range_label} پیدا نشد.{note}"
+                    f"هیچ گفتگویی با آخرین پیام در بازه {range_label} پیدا نشد "
+                    f"(از {len(collected)} گفتگوی فهرست).{note}"
                 )
             with self.mutex:
                 self.preview = matched
@@ -2410,9 +2606,9 @@ class Application:
         page.wait_for_function("""sel => [...document.querySelectorAll(sel)].some(el => el.getAttribute('aria-selected') === 'true' && el.getBoundingClientRect().width > 0)""", arg=TAB, timeout=15000)
         self.log("تب شخصی فعال است؛ در انتظار بارگذاری گفت‌وگوها…")
         self.verify_bound_identity(page)
-        chats = page.locator(CHAT_LIST)
+        chats = self._resolve_personal_chats(page)
         chats.wait_for(state="visible", timeout=15000)
-        chats.locator(ROWS).first.wait_for(state="attached", timeout=15000)
+        chats.locator(ROWS).first.wait_for(state="attached", timeout=20000)
         self.check(page, network)
         return chats
 
@@ -2430,7 +2626,7 @@ class Application:
                 arg=TAB,
                 timeout=15000,
             )
-        chats = page.locator(CHAT_LIST)
+        chats = self._resolve_personal_chats(page)
         if wait_list:
             chats.wait_for(state="visible", timeout=15000)
             chats.locator(ROWS).first.wait_for(state="attached", timeout=15000)
@@ -3759,14 +3955,14 @@ class Application:
             if blocked_now:
                 self.log(f"{len(blocked_now)} مخاطب در لیست مسدودی برنامه است.")
             chats = self.ensure_personal_tab(page, network)
-            chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
+            self._personal_chat_list_scroll_top(page, chats, hard=False)
             idle_since = None
             restarted = False
             sent_here = 0
             while True:
                 self.check(page, network)
                 chats = self.ensure_personal_tab(page, network, wait_list=False)
-                batch = chats.evaluate(LIST_ROWS_JS) or []
+                batch = self._personal_list_batch(page, chats)
                 nxt = next((row for row in batch if row.get("eligible") and row["id"] not in skip), None)
                 if nxt:
                     idle_since = None
@@ -3808,7 +4004,7 @@ class Application:
                         continue
                     page.wait_for_timeout(180)
                     continue
-                offset = chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "advance", "stride": 0.55})
+                offset = self._personal_chat_scroll(page, chats, mode="advance", stride=0.55)
                 moved = offset is not None and offset["after"] > offset["before"] + 0.5
                 if moved:
                     idle_since = None
@@ -3824,7 +4020,7 @@ class Application:
                     restarted = True
                     idle_since = None
                     self.log("یک‌بار از بالای فهرست شخصی دوباره می‌گردیم تا مورد جامانده نماند.")
-                    chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
+                    self._personal_chat_list_scroll_top(page, chats, hard=False)
                     page.wait_for_timeout(400)
                     continue
                 break
@@ -3935,7 +4131,7 @@ class Application:
                     break
                 self.check(page, network)
                 chats = self.ensure_personal_tab(page, network, wait_list=False)
-                batch = chats.evaluate(LIST_ROWS_JS) or []
+                batch = self._personal_list_batch(page, chats)
                 nxt, step = pick_next(batch)
                 if step == "missed":
                     stop_reason = "empty"
@@ -4037,7 +4233,7 @@ class Application:
                             "برای همین بازه پیوی باز نمی‌شود."
                         )
                         break
-                offset = chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "advance", "stride": 0.55})
+                offset = self._personal_chat_scroll(page, chats, mode="advance", stride=0.55)
                 moved = offset is not None and offset["after"] > offset["before"] + 0.5
                 if not in_range_zone:
                     seek_scrolls += 1
