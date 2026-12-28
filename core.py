@@ -23,7 +23,8 @@ PROFILE = Path.home() / "EitaaProfile"
 CURRENT = APP / "current.json"
 LOCK = APP / "instance.json"
 AUTO_TEST_LIMIT = 4
-MAX_RANGE_END = 1000
+# Numeric list range and per-campaign recipient cap (practical unlimited).
+MAX_RANGE_END = 9_999_999
 MAX_RANGE_SIZE = MAX_RANGE_END
 MAX_RECIPIENTS = MAX_RANGE_END
 PAGE_SIZE = 50
@@ -1127,8 +1128,6 @@ def _parse_phone_table_rows(fieldnames, row_dicts, stop=None, *, first_row_numbe
             raise ValueError(f"ردیف {ix}: {exc}") from exc
     if not rows:
         raise ValueError("هیچ شماره‌ای در فایل نیست.")
-    if len(rows) > MAX_RECIPIENTS:
-        raise ValueError(f"حداکثر {MAX_RECIPIENTS} شماره در هر فایل مجاز است.")
     return rows
 
 
@@ -1257,7 +1256,7 @@ class Application:
             phone_list=self.state.get("source")=="phone_list"
             channel_subscribers=self.state.get("source")=="channel_subscribers"
             walking=self.state.get("source") in ("walk_personal", "walk_date_range")
-            if ((not people and not walking and not channel_subscribers) or (not imported and not phone_list and not channel_subscribers and not walking and len(people)>MAX_RECIPIENTS)
+            if ((not people and not walking and not channel_subscribers)
                     or len(set(ids)) != len(ids)
                     or any(r.get("status") not in {"pending", "sending", "submitted", "unknown", "cancelled"} for r in people)):
                 raise RuntimeError("Invalid campaign record. No messages will be sent.")
@@ -1526,20 +1525,16 @@ class Application:
                             "list_time": list_label,
                         }
                     )
-                    if len(matched) >= MAX_RANGE_END:
-                        break
             self.log(
                 f"از روی تاریخ لیست پیوی: {len(matched)} گفتگو در بازه "
                 f"({len(collected) - len(verify_queue)} تاریخ خوانده شد)."
             )
             skipped_no_ts = 0
-            if len(matched) < MAX_RANGE_END and verify_queue:
+            if verify_queue:
                 self.log(
                     f"{len(verify_queue)} گفتگو تاریخ لیست نداشت؛ بررسی داخل چت…"
                 )
                 for checked, (pid, row) in enumerate(verify_queue, start=1):
-                    if len(matched) >= MAX_RANGE_END:
-                        break
                     self.check(page, network)
                     person = {"id": pid, "name": row.get("name") or pid}
                     chats = self.ensure_personal_tab(page, network, wait_list=False)
@@ -3025,9 +3020,9 @@ class Application:
             selected=payload.get("ids")
             imported=self.preview_source=="consent_csv"
             phone_list=self.preview_source=="phone_list"
-            if (not isinstance(selected,list) or not selected or
-                (not imported and not phone_list and len(selected)>MAX_RECIPIENTS) or
-                any(not isinstance(i,str) for i in selected) or len(set(selected))!=len(selected)):
+            if (not isinstance(selected, list) or not selected
+                or any(not isinstance(i, str) for i in selected)
+                or len(set(selected)) != len(selected)):
                 raise ValueError("گیرندگان باید متفاوت و از فهرست معتبر انتخاب شده باشند.")
             if imported and payload.get("consent_roster_reviewed") is not True:
                 raise ValueError("فهرست رضایت و بررسی دستی هر پیام باید تأیید شود.")
@@ -3509,10 +3504,6 @@ class Application:
                         continue
                     global_seen.add(uid)
                     processed += 1
-                    if processed > MAX_RECIPIENTS:
-                        raise RuntimeError(
-                            f"بیش از {MAX_RECIPIENTS} مشترک در یک عملیات پردازش شد؛ عملیات متوقف شد."
-                        )
                     pre = self._subscriber_skip_before_send(person)
                     if pre:
                         skipped += 1

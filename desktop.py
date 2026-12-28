@@ -29,7 +29,6 @@ from core import (
     APP,
     EITAA_CHANNEL_SUBSCRIBER_LIMIT_NOTE,
     DEFAULT_OPT_OUT_TOKEN,
-    MAX_RECIPIENTS,
     MAX_RANGE_SIZE,
     MAX_RANGE_END,
     PAGE_SIZE,
@@ -135,7 +134,7 @@ QScrollArea { border: 0; }
 QScrollBar:vertical { width: 10px; background: transparent; margin: 2px; }
 QScrollBar::handle:vertical { background: #cdd5df; border-radius: 4px; min-height: 24px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-QFrame#onboardCard { background: white; border: 1px solid #dfe6ee; border-radius: 14px; max-width: 440px; }
+QFrame#onboardCard { background: white; border: 1px solid #dfe6ee; border-radius: 14px; min-width: 480px; max-width: 560px; }
 QWidget#onboardRoot { background: #edf1f6; }
 QFrame#navSidebar { background: #152a42; border: none; border-radius: 12px; }
 QLabel#navTitle { color: #ffffff; font-size: 15px; font-weight: 700; padding: 2px 4px 8px 4px; }
@@ -794,6 +793,8 @@ class Window(QMainWindow):
         row.addStretch(1)
         card_f, cl = card("onboardCard")
         card_f.setObjectName("onboardCard")
+        card_f.setMinimumWidth(520)
+        card_f.setMaximumWidth(560)
         icon = QLabel()
         icon.setPixmap(QIcon(str(RESOURCES / "app.ico")).pixmap(52, 52))
         icon.setAlignment(Qt.AlignCenter)
@@ -810,6 +811,7 @@ class Window(QMainWindow):
         page, cl, _ = self._onboard_page("فعال‌سازی لایسنس", "کلید یکبارمصرف را وارد کنید تا استفاده از برنامه آغاز شود.")
         cl.addWidget(label("کلید فعال‌سازی", "muted"))
         self.license_key_input = field_height(QLineEdit())
+        self.license_key_input.setMinimumWidth(440)
         self.license_key_input.setPlaceholderText("کلید را اینجا وارد کنید…")
         self.license_key_input.setLayoutDirection(Qt.LeftToRight)
         self.license_key_input.returnPressed.connect(self.submit_license_onboarding)
@@ -1541,7 +1543,11 @@ class Window(QMainWindow):
     def range_changed(self):
         if not hasattr(self,"people"):return
         n=self.last.value()-self.first.value()+1
-        self.range_count.setText(f"{fa(n)} ردیف" if 1<=n<=MAX_RANGE_SIZE else "بازه نامعتبر")
+        self.range_count.setText(
+            f"{fa(n)} ردیف"
+            if 1 <= n <= MAX_RANGE_SIZE and 1 <= self.first.value() <= self.last.value() <= MAX_RANGE_END
+            else "بازه نامعتبر"
+        )
         with self.engine.mutex:
             if not self.engine.busy:
                 self.engine.preview=[];self.engine.preview_token=None;self.engine.preview_source="personal"
@@ -1668,8 +1674,11 @@ class Window(QMainWindow):
 
     def request_preview(self):
         first,last=self.first.value(),self.last.value()
-        if not (1<=first<=last<=MAX_RANGE_END and last-first+1<=MAX_RANGE_SIZE):
-            self.fail(f"بازه باید صعودی و حداکثر {fa(MAX_RANGE_SIZE)} ردیف باشد.");return
+        if not (1 <= first <= last <= MAX_RANGE_END and last - first + 1 <= MAX_RANGE_SIZE):
+            self.fail(
+                f"بازه باید صعودی باشد (از ۱ تا {fa(MAX_RANGE_END)}؛ حداکثر {fa(MAX_RANGE_SIZE)} ردیف در یک دریافت)."
+            )
+            return
         with self.engine.mutex:
             self.engine.preview=[];self.engine.preview_token=None;self.engine.preview_source="personal"
         self.preview_token=None;self.preview_items=[];self.checked_ids.clear();self.preview_page=0;self.rendered_preview_page=None;self.render_preview([])
@@ -2213,7 +2222,7 @@ class Window(QMainWindow):
             and bool(v.get("preview_token"))
             and has_content
             and sel >= 1
-            and (admin_channels or imported or phone_list or date_range or sel <= MAX_RECIPIENTS)
+            and (admin_channels or imported or phone_list or date_range or sel >= 1)
             and mode_send
         )
         self.send_all_btn.setEnabled(licensed and not busy and not active and has_content and mode == "send_all")
