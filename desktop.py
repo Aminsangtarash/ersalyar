@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import os
 import re
@@ -41,6 +42,7 @@ from core import (
     read_json,
     DuplicateRecipientsError,
     format_jalali_date,
+    format_date_range_filter,
 )
 from licensing.client import LicenseAPIError, LicenseClient, LicenseOfflineError
 from licensing.user_messages import explain_license_error, license_banner_for_state, license_offline_banner
@@ -194,6 +196,19 @@ def field_height(w, h=36):
     return w
 
 
+def _jdatetime_spec_ok() -> bool:
+    try:
+        return importlib.util.find_spec("jdatetime") is not None
+    except Exception:
+        return False
+
+
+def _jdt():
+    import jdatetime as jdt
+
+    return jdt
+
+
 JALALI_MONTH_NAMES = (
     "فروردین",
     "اردیبهشت",
@@ -211,19 +226,25 @@ JALALI_MONTH_NAMES = (
 
 
 def _jalali_days_in_month(year: int, month: int) -> int:
-    import jdatetime as jdt
-
     if month <= 6:
         return 31
     if month <= 11:
         return 30
-    return 30 if jdt.date.isleap(year) else 29
+    try:
+        return 30 if _jdt().date.isleap(year) else 29
+    except ImportError:
+        return 30
 
 
 def _current_jalali_year() -> int:
-    import jdatetime as jdt
-
-    return int(jdt.date.today().year)
+    try:
+        return int(_jdt().date.today().year)
+    except ImportError:
+        g = date.today()
+        y = g.year - 621
+        if g.month > 3 or (g.month == 3 and g.day >= 21):
+            y += 1
+        return y
 
 
 class JalaliDateSelector(QWidget):
@@ -265,8 +286,11 @@ class JalaliDateSelector(QWidget):
         self.month_cb.currentIndexChanged.connect(self._on_month_year_changed)
         self.year_cb.currentIndexChanged.connect(self._on_month_year_changed)
 
-        today = date.today()
-        self.set_gregorian(today)
+        self._jdatetime_missing = not _jdatetime_spec_ok()
+        if self._jdatetime_missing:
+            self.set_jalali(_current_jalali_year(), 1, 1)
+        else:
+            self.set_gregorian(date.today())
 
     def _emit(self):
         if not self._block:
@@ -296,9 +320,7 @@ class JalaliDateSelector(QWidget):
         self.day_cb.blockSignals(False)
 
     def set_gregorian(self, value: date):
-        import jdatetime as jdt
-
-        j = jdt.date.fromgregorian(date=value)
+        j = _jdt().date.fromgregorian(date=value)
         self.set_jalali(j.year, j.month, j.day)
 
     def set_jalali(self, year: int, month: int, day: int):
@@ -316,13 +338,16 @@ class JalaliDateSelector(QWidget):
         self._block = False
 
     def to_gregorian(self) -> date:
-        import jdatetime as jdt
-
+        if self._jdatetime_missing:
+            raise ValueError(
+                "ماژول jdatetime نصب نیست. در پوشهٔ برنامه اجرا کنید: pip install jdatetime "
+                "یا فایل requirements.txt را نصب کنید."
+            )
         year = int(self.year_cb.currentData())
         month = int(self.month_cb.currentData())
         day = int(self.day_cb.currentData())
         try:
-            return jdt.date(year, month, day).togregorian()
+            return _jdt().date(year, month, day).togregorian()
         except ValueError as exc:
             raise ValueError("تاریخ شمسی انتخاب‌شده نامعتبر است.") from exc
 
@@ -1130,27 +1155,42 @@ class Window(QMainWindow):
         dcl.addWidget(label("بازه تاریخ آخرین پیام", "sectionTitle"))
         dcl.addWidget(
             label(
-                "فقط گفتگوهای شخصی که تاریخ کنار نام در لیست پیوی (مثل ۱۴۰۴/۰۶/۱۷) "
-                "بین این دو تاریخ شمسی است. برای «امروز/دیروز/ساعت» در صورت نیاز داخل چت هم بررسی می‌شود.",
+                "تاریخ آخرین پیام در لیست پیوی (مثل ۱۴۰۴/۰۶/۱۷). حداقل یکی از «از» یا «تا» را فعال کنید؛ "
+                "فقط از: همان روز به بعد · فقط تا: همان روز و قبل‌تر · هر دو: بازهٔ بسته.",
                 "sectionHint",
                 True,
             )
         )
         from_row = QHBoxLayout()
         from_row.setSpacing(8)
-        from_row.addWidget(label("از تاریخ"))
+        self.date_use_from = QCheckBox("از تاریخ")
+        self.date_use_from.setChecked(True)
         self.date_range_from = JalaliDateSelector()
+        from_row.addWidget(self.date_use_from)
         from_row.addWidget(self.date_range_from, 1)
         dcl.addLayout(from_row)
         to_row = QHBoxLayout()
         to_row.setSpacing(8)
-        to_row.addWidget(label("تا تاریخ"))
+        self.date_use_to = QCheckBox("تا تاریخ")
+        self.date_use_to.setChecked(False)
         self.date_range_to = JalaliDateSelector()
+        to_row.addWidget(self.date_use_to)
         to_row.addWidget(self.date_range_to, 1)
         dcl.addLayout(to_row)
         today = date.today()
-        self.date_range_from.set_gregorian(today - timedelta(days=14))
-        self.date_range_to.set_gregorian(today)
+        if _jdatetime_spec_ok():
+            self.date_range_from.set_gregorian(today - timedelta(days=14))
+            self.date_range_to.set_gregorian(today)
+        self.date_use_from.toggled.connect(self._on_date_filter_toggled)
+        self.date_use_to.toggled.connect(self._on_date_filter_toggled)
+        self._on_date_filter_toggled()
+        self.date_jdatetime_warning = label(
+            "برای تاریخ شمسی بسته jdatetime لازم است: pip install -r requirements.txt",
+            "error",
+            True,
+        )
+        self.date_jdatetime_warning.setVisible(not _jdatetime_spec_ok())
+        dcl.addWidget(self.date_jdatetime_warning)
         self.date_range_from.value_changed.connect(self.update_controls)
         self.date_range_to.value_changed.connect(self.update_controls)
         self.date_range_hint = label("", "muted", True)
@@ -1607,7 +1647,7 @@ class Window(QMainWindow):
             self.fail(exc)
             return
         self.date_range_hint.setText(
-            f"از {format_jalali_date(start)} تا {format_jalali_date(end)} (شمسی، بر اساس روز محلی سیستم)"
+            f"{format_date_range_filter(start, end)} · بر اساس روز محلی سیستم"
         )
         with self.engine.mutex:
             self.engine.preview = []
@@ -1825,17 +1865,40 @@ class Window(QMainWindow):
             self.fail(exc)
         self.refresh()
 
+    def _on_date_filter_toggled(self, *_args):
+        use_from = self.date_use_from.isChecked()
+        use_to = self.date_use_to.isChecked()
+        if not use_from and not use_to:
+            if self.sender() is self.date_use_from:
+                self.date_use_to.blockSignals(True)
+                self.date_use_to.setChecked(True)
+                self.date_use_to.blockSignals(False)
+                use_to = True
+            else:
+                self.date_use_from.blockSignals(True)
+                self.date_use_from.setChecked(True)
+                self.date_use_from.blockSignals(False)
+                use_from = True
+        self.date_range_from.setEnabled(use_from)
+        self.date_range_to.setEnabled(use_to)
+        self.update_controls()
+
     def _parsed_by_date_range(self):
+        if not self.date_use_from.isChecked() and not self.date_use_to.isChecked():
+            raise ValueError("حداقل یکی از «از تاریخ» یا «تا تاریخ» را فعال کنید.")
+        start = end = None
         try:
-            start = self.date_range_from.to_gregorian()
-            end = self.date_range_to.to_gregorian()
+            if self.date_use_from.isChecked():
+                start = self.date_range_from.to_gregorian()
+            if self.date_use_to.isChecked():
+                end = self.date_range_to.to_gregorian()
         except ImportError as exc:
             raise ValueError(
                 "ماژول jdatetime برای تاریخ شمسی در دسترس نیست. در محیط توسعه: pip install jdatetime"
             ) from exc
         except ValueError as exc:
             raise ValueError("تاریخ شمسی انتخاب‌شده نامعتبر است.") from exc
-        if start > end:
+        if start is not None and end is not None and start > end:
             raise ValueError("تاریخ شروع نباید بعد از تاریخ پایان باشد.")
         return start, end
 
@@ -1852,7 +1915,7 @@ class Window(QMainWindow):
             self.fail(exc)
             return
         prompt = (
-            f"پیام به پیوی‌هایی که آخرین پیامشان بین {format_jalali_date(start)} و {format_jalali_date(end)} است ارسال می‌شود.\n"
+            f"پیام به پیوی‌هایی که آخرین پیامشان در بازه «{format_date_range_filter(start, end)}» است ارسال می‌شود.\n"
             "فهرست شخصی از بالا اسکن می‌شود (بدون «دریافت گیرندگان»).\n"
             "تاریخ از برچسب ردیف لیست خوانده می‌شود؛ مسدودی و سابقهٔ همین پیام اعمال می‌شود.\nادامه می‌دهید؟"
         )
@@ -1860,8 +1923,8 @@ class Window(QMainWindow):
             return
         payload = {
             "reviewed_recipients": True,
-            "date_range_start": start.isoformat(),
-            "date_range_end": end.isoformat(),
+            "date_range_start": start.isoformat() if start else None,
+            "date_range_end": end.isoformat() if end else None,
             "message": self.message.toPlainText(),
             "media_type": self.kind(),
             "media_path": str(self.media_file) if self.kind() != "text" and self.media_file else None,
@@ -2175,7 +2238,9 @@ class Window(QMainWindow):
             )
         elif mode == "by_date":
             if not by_date_ok:
-                self.footer_state.setText("بازهٔ شمسی را با منوهای روز، ماه و سال تنظیم کنید (شروع قبل از پایان).")
+                self.footer_state.setText(
+                    "حداقل یکی از «از تاریخ» یا «تا تاریخ» را فعال کنید؛ در صورت هر دو، شروع قبل از پایان باشد."
+                )
             elif has_content:
                 self.footer_state.setText(
                     "«ارسال به همه گیرندگان این بازه» بدون دریافت لیست؛ یا «دریافت گیرندگان» برای انتخاب دستی."
@@ -2193,9 +2258,13 @@ class Window(QMainWindow):
             self.date_range_preview_btn.setEnabled(
                 licensed and not busy and not active and mode == "by_date" and by_date_ok
             )
-        if hasattr(self, "date_range_from"):
-            for w in (self.date_range_from, self.date_range_to):
-                w.setEnabled(licensed and not busy and not active and mode == "by_date")
+        if hasattr(self, "date_use_from"):
+            date_en = licensed and not busy and not active and mode == "by_date"
+            self.date_use_from.setEnabled(date_en)
+            self.date_use_to.setEnabled(date_en)
+            if hasattr(self, "date_range_from"):
+                self.date_range_from.setEnabled(date_en and self.date_use_from.isChecked())
+                self.date_range_to.setEnabled(date_en and self.date_use_to.isChecked())
         self.phone_import_btn.setEnabled(licensed and not busy and mode == "phone_list")
         self.phone_sample_btn.setEnabled(not busy and mode == "phone_list")
         self.admin_channels_btn.setEnabled(licensed and not busy and not active and mode == "channel")
@@ -2363,6 +2432,17 @@ def old_web_active():
 
 def main():
     app=make_app()
+    if not _jdatetime_spec_ok():
+        QMessageBox.warning(
+            None,
+            "تاریخ شمسی",
+            "بسته jdatetime نصب نیست.\n\n"
+            "در پوشهٔ برنامه اجرا کنید:\n"
+            "  pip install jdatetime\n"
+            "یا:\n"
+            "  pip install -r requirements.txt\n\n"
+            "برنامه باز می‌شود؛ تا زمان نصب، «ارسال با تاریخ» کار نمی‌کند.",
+        )
     lock=QLockFile(str(APP/"desktop.lock"));lock.setStaleLockTime(30000)
     if not lock.tryLock(0):QMessageBox.information(None,"ارسال‌یار ایتا","نسخه دسکتاپ از قبل اجرا شده است.");return
     try:

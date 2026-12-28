@@ -88,6 +88,38 @@ SEARCH_INPUT = (
     "#search-container input, .search-super input.input-search-input, "
     "input.input-search-input, .search-input input"
 )
+DELETED_PEER_RE = re.compile(
+    r"deleted\s*account|account\s*deleted|حساب\s*حذف|کاربر\s*حذف|حذف[\s-]*شده",
+    re.I,
+)
+NO_SEND_PEER_RE = re.compile(
+    r"نمی\s*توانید\s*پیام|امکان\s*ارسال\s*پیام\s*وجود\s*ندار|"
+    r"you\s+can.?t\s+write|can.?t\s+send\s+messages|پیام\s*خصوصی\s*غیرفعال|کاربر\s*ناموجود",
+    re.I,
+)
+PEER_SEND_BLOCK_JS = """(peerId) => {
+    const pid = String(peerId || '');
+    const deletedRe = /deleted\\s*account|account\\s*deleted|حساب\\s*حذف|کاربر\\s*حذف|حذف[\\s-]*شده/i;
+    const banRe = /نمی[\\s-]*توانید|امکان\\s*ارسال|ارسال\\s*پیام\\s*وجود\\s*ندار|you can.?t write|can.?t send messages|پیام\\s*خصوصی\\s*غیرفعال/i;
+    const row = document.querySelector('a.chatlist-chat[data-peer-id="' + pid + '"]');
+    if (row && deletedRe.test((row.innerText || '').replace(/\\s+/g, ' '))) {
+        return 'deleted';
+    }
+    const col = document.querySelector('#column-center');
+    if (!col) return null;
+    const blob = (col.innerText || '').replace(/\\s+/g, ' ');
+    if (deletedRe.test(blob.slice(0, 4500))) return 'deleted';
+    if (banRe.test(blob.slice(0, 4500))) return 'restricted';
+    const ed = document.querySelector(
+        'div.input-message-input[role="textbox"][data-peer-id="' + pid + '"]:not(.input-field-input-fake)'
+    );
+    if (col.querySelector('.chat, .bubbles, .bubbles-inner') && !ed) {
+        if (banRe.test(blob) || deletedRe.test(blob)) return 'no_editor';
+        const info = col.querySelector('.chat-info[data-peer-id="' + pid + '"], [data-peer-id="' + pid + '"]');
+        if (info && !ed) return 'no_editor';
+    }
+    return null;
+}"""
 AUTH_PHONE_INPUT_SELECTORS = (
     "#sign-in-phone-number",
     "#phone-number",
@@ -124,7 +156,8 @@ LIST_ROWS_JS = r"""ul => {
             const id=el.dataset.peerId;
             const name=el.querySelector('.peer-title')?.innerText?.trim()||'';
             const text=(el.innerText||'').replace(/\u200c/g,'');
-            const eligible=Boolean(name && /^\d+$/.test(id) && name !== 'ایتا' &&
+            const deleted=/deleted\\s*account|account\\s*deleted|حساب\\s*حذف|کاربر\\s*حذف|حذف[\\s-]*شده/i.test(text)||/حساب\\s*حذف|حذف[\\s-]*شده/i.test(name);
+            const eligible=Boolean(name && /^\\d+$/.test(id) && !deleted && name !== 'ایتا' &&
                 name !== 'پیام‌های ذخیره شده' && name !== 'پیام های ذخیره شده' &&
                 !text.includes('تبلیغات') && !text.includes('پیامهای ذخیره شده'));
             const timeNode=(
@@ -704,16 +737,63 @@ def infer_last_msg_date_from_list_label(label: str, ref: date | None = None) -> 
     return None
 
 
-def row_last_msg_in_date_range(row: dict, start_date: date, end_date: date, ref: date | None = None) -> bool:
+def msg_day_matches_date_filter(
+    msg_day: date | None,
+    list_label: str,
+    *,
+    start_date: date | None,
+    end_date: date | None,
+    ref: date | None = None,
+) -> bool:
+    ref = ref or datetime.now().astimezone().date()
+    if start_date is None and end_date is None:
+        return False
+    if start_date is not None and end_date is not None and start_date > end_date:
+        return False
+    compact = digits_to_ascii(norm(list_label or ""))
+    is_time_only = bool(re.fullmatch(r"\d{1,2}:\d{2}", compact))
+    if msg_day is None and not is_time_only:
+        return False
+    if is_time_only:
+        if start_date is not None and end_date is not None:
+            if not (start_date <= ref <= end_date):
+                return False
+        elif start_date is not None and ref < start_date:
+            return False
+        elif end_date is not None and ref > end_date:
+            return False
+        msg_day = ref
+    if msg_day is None:
+        return False
+    if start_date is not None and msg_day < start_date:
+        return False
+    if end_date is not None and msg_day > end_date:
+        return False
+    return True
+
+
+def row_last_msg_in_date_range(
+    row: dict,
+    start_date: date | None,
+    end_date: date | None,
+    ref: date | None = None,
+) -> bool:
     ref = ref or datetime.now().astimezone().date()
     list_label = row.get("rowTime") or ""
     msg_day = infer_last_msg_date_from_list_label(list_label, ref)
-    if msg_day is None:
-        return False
-    compact = digits_to_ascii(norm(list_label))
-    if re.fullmatch(r"\d{1,2}:\d{2}", compact) and not (start_date <= ref <= end_date):
-        return False
-    return start_date <= msg_day <= end_date
+    return msg_day_matches_date_filter(
+        msg_day, list_label, start_date=start_date, end_date=end_date, ref=ref
+    )
+
+
+def format_date_range_filter(start_date: date | None, end_date: date | None) -> str:
+    if start_date is not None and end_date is not None:
+        return f"از {format_jalali_date(start_date)} تا {format_jalali_date(end_date)}"
+    if start_date is not None:
+        return f"از {format_jalali_date(start_date)} به بعد (شامل همان روز)"
+    if end_date is not None:
+        return f"تا {format_jalali_date(end_date)} (شامل همان روز)"
+    return "بدون بازه"
 
 
 def atomic_json(path, obj):
@@ -1398,27 +1478,31 @@ class Application:
             break
         return collected, chats
 
-    def discover_date_range(self, start_date: date, end_date: date):
-        if not isinstance(start_date, date) or not isinstance(end_date, date):
-            raise ValueError("بازه تاریخ نامعتبر است.")
-        if start_date > end_date:
-            raise ValueError("تاریخ شروع نباید بعد از تاریخ پایان باشد.")
-        span = (end_date - start_date).days + 1
-        if span > 366:
-            raise ValueError("بازه تاریخ حداکثر ۳۶۶ روز شمسی/میلادی متوالی مجاز است.")
+    def discover_date_range(self, start_date: date | None, end_date: date | None):
+        if start_date is not None and not isinstance(start_date, date):
+            raise ValueError("تاریخ شروع نامعتبر است.")
+        if end_date is not None and not isinstance(end_date, date):
+            raise ValueError("تاریخ پایان نامعتبر است.")
+        if start_date is None and end_date is None:
+            raise ValueError("حداقل یکی از «از تاریخ» یا «تا تاریخ» را مشخص کنید.")
+        if start_date is not None and end_date is not None:
+            if start_date > end_date:
+                raise ValueError("تاریخ شروع نباید بعد از تاریخ پایان باشد.")
+            span = (end_date - start_date).days + 1
+            if span > 366:
+                raise ValueError("بازه تاریخ حداکثر ۳۶۶ روز شمسی/میلادی متوالی مجاز است.")
         with self.mutex:
             self.preview = []
             self.preview_token = None
             self.preview_source = "personal_date_range"
 
-        start_label = format_jalali_date(start_date)
-        end_label = format_jalali_date(end_date)
+        range_label = format_date_range_filter(start_date, end_date)
 
         def action(page, network):
             collected, chats = self._collect_all_personal_chats(page, network)
             self.log(
                 f"فهرست شخصی: {len(collected)} گفتگو. "
-                f"بررسی تاریخ آخرین پیام برای بازه {start_label} تا {end_label}…"
+                f"بررسی تاریخ آخرین پیام برای بازه {range_label}…"
             )
             matched = []
             verify_queue = []
@@ -1429,12 +1513,9 @@ class Application:
                 if msg_day is None:
                     verify_queue.append((pid, row))
                     continue
-                compact_time = digits_to_ascii(norm(list_label))
-                if re.fullmatch(r"\d{1,2}:\d{2}", compact_time) and not (
-                    start_date <= today_ref <= end_date
+                if msg_day_matches_date_filter(
+                    msg_day, list_label, start_date=start_date, end_date=end_date, ref=today_ref
                 ):
-                    continue
-                if start_date <= msg_day <= end_date:
                     matched.append(
                         {
                             "id": pid,
@@ -1465,6 +1546,15 @@ class Application:
                     try:
                         chat = self.resolve_chat_row(page, network, chats, person, search_name=None)
                         chat.first.click(timeout=8000)
+                    except RuntimeError as exc:
+                        if DELETED_PEER_RE.search(str(exc)) or "حذف" in str(exc) or "قابل ارسال" in str(exc):
+                            skipped_no_ts += 1
+                            continue
+                        try:
+                            self.locate_via_search(page, pid, person["name"], network)
+                        except Exception:
+                            skipped_no_ts += 1
+                            continue
                     except Exception:
                         try:
                             self.locate_via_search(page, pid, person["name"], network)
@@ -1472,11 +1562,20 @@ class Application:
                             skipped_no_ts += 1
                             continue
                     page.wait_for_timeout(320)
+                    if self._peer_send_block_reason(page, pid):
+                        skipped_no_ts += 1
+                        continue
                     msg_day = self.last_message_local_date(page)
                     if msg_day is None:
                         skipped_no_ts += 1
                         continue
-                    if start_date <= msg_day <= end_date:
+                    if msg_day_matches_date_filter(
+                        msg_day,
+                        row.get("rowTime") or "",
+                        start_date=start_date,
+                        end_date=end_date,
+                        ref=today_ref,
+                    ):
                         matched.append(
                             {
                                 "id": pid,
@@ -1497,7 +1596,7 @@ class Application:
                 if skipped_no_ts:
                     note = f" ({skipped_no_ts} گفتگو بدون زمان قابل‌خواندن)"
                 raise RuntimeError(
-                    f"هیچ گفتگویی با آخرین پیام در بازه {start_label} تا {end_label} پیدا نشد.{note}"
+                    f"هیچ گفتگویی با آخرین پیام در بازه {range_label} پیدا نشد.{note}"
                 )
             with self.mutex:
                 self.preview = matched
@@ -1505,7 +1604,7 @@ class Application:
                 self.login_ready = True
             self.log(
                 f"بازه تاریخ: {len(matched)} گیرنده از {len(collected)} گفتگو "
-                f"(آخرین پیام بین {start_label} و {end_label})."
+                f"(آخرین پیام: {range_label})."
             )
 
         self.browser(action)
@@ -3085,15 +3184,20 @@ class Application:
     def prepare_date_range_walk(self, payload):
         start_s = payload.get("date_range_start")
         end_s = payload.get("date_range_end")
-        if not start_s or not end_s:
-            raise ValueError("بازه تاریخ شروع و پایان لازم است.")
+        if not start_s and not end_s:
+            raise ValueError("حداقل یکی از تاریخ شروع یا پایان لازم است.")
+        start_d = end_d = None
         try:
-            start_d = date.fromisoformat(str(start_s))
-            end_d = date.fromisoformat(str(end_s))
+            if start_s:
+                start_d = date.fromisoformat(str(start_s))
+            if end_s:
+                end_d = date.fromisoformat(str(end_s))
         except ValueError as exc:
             raise ValueError("بازه تاریخ ذخیره‌شده نامعتبر است.") from exc
-        if start_d > end_d:
+        if start_d is not None and end_d is not None and start_d > end_d:
             raise ValueError("تاریخ شروع نباید بعد از تاریخ پایان باشد.")
+        if start_d is not None and end_d is not None and (end_d - start_d).days + 1 > 366:
+            raise ValueError("بازه تاریخ حداکثر ۳۶۶ روز متوالی مجاز است.")
         with self.mutex:
             if self.busy:
                 raise ValueError("عملیات دیگری در حال اجراست.")
@@ -3128,8 +3232,8 @@ class Application:
                 "media_hash": media_hash,
                 "media_name": media_name,
                 "source": "walk_date_range",
-                "date_range_start": start_d.isoformat(),
-                "date_range_end": end_d.isoformat(),
+                "date_range_start": start_d.isoformat() if start_d else None,
+                "date_range_end": end_d.isoformat() if end_d else None,
                 "review_required": False,
                 "manual_repeat": False,
                 "image_path": str(media_path) if media_type == "image" else None,
@@ -3144,8 +3248,8 @@ class Application:
             self.preview_token = None
             self.preview = []
         self.log(
-            "ارسال به پیوی‌هایی که آخرین پیامشان بین "
-            f"{format_jalali_date(start_d)} و {format_jalali_date(end_d)} است (بدون پیش‌نمایش)…"
+            "ارسال به پیوی‌هایی که آخرین پیامشان در بازه "
+            f"{format_date_range_filter(start_d, end_d)} است (بدون پیش‌نمایش)…"
         )
         self.begin("ارسال بازه تاریخ", self.send_date_range_walk)
 
@@ -3193,6 +3297,40 @@ class Application:
     def _is_fatal_send_error(self, exc):
         text = str(exc)
         return any(marker in text for marker in ("توقف توسط کاربر", "HTTP 429", "هشدار ایتا:"))
+
+    def _unreachable_reason_from_text(self, text: str) -> str | None:
+        if not text:
+            return None
+        if DELETED_PEER_RE.search(text):
+            return "حساب کاربری حذف شده"
+        if NO_SEND_PEER_RE.search(text):
+            return "امکان ارسال پیام به این گفتگو نیست"
+        return None
+
+    def _peer_send_block_reason(self, page, peer_id) -> str | None:
+        try:
+            code = page.evaluate(PEER_SEND_BLOCK_JS, str(peer_id))
+        except Exception:
+            return None
+        return {
+            "deleted": "حساب کاربری حذف شده",
+            "restricted": "امکان ارسال پیام به این گفتگو نیست",
+            "no_editor": "گفتگو قابل ارسال نیست (حساب حذف‌شده یا محدودیت ایتا)",
+        }.get(code)
+
+    def _raise_if_peer_blocked(self, page, peer_id, row_locator=None):
+        if row_locator is not None:
+            try:
+                reason = self._unreachable_reason_from_text(row_locator.inner_text(timeout=2000))
+                if reason:
+                    raise RuntimeError(reason)
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+        reason = self._peer_send_block_reason(page, peer_id)
+        if reason:
+            raise RuntimeError(reason)
 
     def _record_skip(self, person, exc):
         detail = str(exc)[:350]
@@ -3284,8 +3422,17 @@ class Application:
                 if person["status"] in ("submitted", "cancelled"):
                     continue
                 if person["status"] != "pending":
-                    self.pause("ارسال قبلی نامشخص است. بررسی دستی لازم است.")
-                    return
+                    self._record_skip(
+                        person,
+                        RuntimeError(
+                            f"وضعیت «{person['status']}» — ارسال به این مخاطب انجام نشد؛ رد شد."
+                        ),
+                    )
+                    try:
+                        chats = self.ensure_personal_tab(page, network, wait_list=False)
+                    except Exception:
+                        pass
+                    continue
                 start = time.perf_counter()
                 try:
                     self.check(page, network)
@@ -3524,12 +3671,14 @@ class Application:
         send_key = self.send_key
         if send_key not in ("Enter", "Control+Enter"):
             raise ValueError("کلید ارسال نامعتبر است.")
-        start_d = date.fromisoformat(self.state["date_range_start"])
-        end_d = date.fromisoformat(self.state["date_range_end"])
+        start_s = self.state.get("date_range_start")
+        end_s = self.state.get("date_range_end")
+        start_d = date.fromisoformat(start_s) if start_s else None
+        end_d = date.fromisoformat(end_s) if end_s else None
         self.log(
             "کلید ارسال: "
             + send_key
-            + f" · بازه {format_jalali_date(start_d)} تا {format_jalali_date(end_d)}"
+            + f" · بازه {format_date_range_filter(start_d, end_d)}"
         )
 
         def action(page, network):
@@ -3711,7 +3860,13 @@ class Application:
             if editor:
                 self.log(f"گفتگوی خصوصی باز شد (شناسه {pid}).")
                 return editor
+            blocked = self._peer_send_block_reason(page, pid)
+            if blocked:
+                raise RuntimeError(blocked)
             page.wait_for_timeout(300)
+        blocked = self._peer_send_block_reason(page, pid)
+        if blocked:
+            raise RuntimeError(blocked)
         raise RuntimeError(
             f"گفتگو باز نشد؛ کادر پیام برای شناسه {pid} آماده نشد. {last_error[:160]}"
         )
@@ -3734,7 +3889,13 @@ class Application:
         selector = f'div.input-message-input[role="textbox"][data-peer-id="{pid}"]:not(.input-field-input-fake)'
         last_error = "کادر پیام دیده نشد."
         current_chat = chat
-        for attempt in range(4):
+        try:
+            self._raise_if_peer_blocked(page, pid, current_chat if current_chat and current_chat.count() else None)
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
+        for attempt in range(3):
             self.check(page, network)
             self.close_media_dialog(page)
             try:
@@ -3749,7 +3910,11 @@ class Application:
                     current_chat.evaluate("el => el.click()")
                 except Exception as exc:
                     last_error = str(exc)
-            wait_ms = 7000 if attempt >= 2 else 5000
+            page.wait_for_timeout(220)
+            blocked = self._peer_send_block_reason(page, pid)
+            if blocked:
+                raise RuntimeError(blocked)
+            wait_ms = 4500 if attempt else 3500
             editor = page.locator(selector)
             try:
                 editor.wait_for(state="visible", timeout=wait_ms)
@@ -3758,6 +3923,9 @@ class Application:
                 last_error = "کادر واقعی پیام یکتا نیست."
             except Exception as exc:
                 last_error = str(exc)
+                blocked = self._peer_send_block_reason(page, pid)
+                if blocked:
+                    raise RuntimeError(blocked) from exc
             if attempt == 1 and chats is not None:
                 self.log(f"{person.get('name')}: گفتگو باز نشد؛ یک گفتگوی دیگر باز می‌شود و دوباره تلاش می‌شود…")
                 self._nudge_chat_list(page, chats, pid)
@@ -4449,8 +4617,11 @@ class Application:
                     pass
                 if count > 1:
                     self.log(f"چند ردیف برای {label} در فهرست دیده شد؛ اولین ردیف قابل مشاهده انتخاب شد.")
+                self._raise_if_peer_blocked(page, peer_id, row)
                 return row
-        return self.locate_saved_chat(page, peer_id, network, label=label, search_name=search_name)
+        row = self.locate_saved_chat(page, peer_id, network, label=label, search_name=search_name)
+        self._raise_if_peer_blocked(page, peer_id, row)
+        return row
 
     def locate_saved_chat(self, page, peer_id, network, label=None, search_name=None):
         """Find the saved ID without bouncing the chat list to the top."""

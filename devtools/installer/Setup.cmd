@@ -72,12 +72,12 @@ call :STAGE 4 "Installing Python packages"
 echo Installing required Python packages from PyPI...
 "%VPY%" -m pip install --no-input --upgrade pip
 if errorlevel 1 goto :FAIL
-"%VPY%" -m pip install --no-input "playwright>=1.55,<2" "PySide6>=6.8,<7" "pyinstaller>=6.15,<7"
+"%VPY%" -m pip install --no-input "playwright>=1.55,<2" "PySide6>=6.8,<7" "pyinstaller>=6.15,<7" "jdatetime>=5.0,<6" "openpyxl>=3.1,<4"
 if errorlevel 1 goto :FAIL
 call :STAGE 5 "Building desktop executable"
 echo Building desktop executable for Windows...
 set "SRC=%~dp0..\..\"
-"%VPY%" -m PyInstaller --noconfirm --clean --onefile --windowed --name EitaaSenderDesktop --collect-all playwright --icon "%SRC%app.ico" --add-data "%SRC%app.ico;." --add-data "%SRC%fonts;fonts" --distpath "%APPDIR%\bin" --workpath "%BUILDDIR%\work" --specpath "%BUILDDIR%" "%SRC%desktop.py"
+"%VPY%" -m PyInstaller --noconfirm --clean --onefile --windowed --name EitaaSenderDesktop --collect-all playwright --collect-all jdatetime --icon "%SRC%app.ico" --add-data "%SRC%app.ico;." --add-data "%SRC%fonts;fonts" --distpath "%APPDIR%\bin" --workpath "%BUILDDIR%\work" --specpath "%BUILDDIR%" "%SRC%desktop.py"
 if errorlevel 1 goto :FAIL
 if not exist "%APPDIR%\bin\EitaaSenderDesktop.exe" goto :FAIL
 call :STAGE 6 "Finalizing installation"
