@@ -1484,12 +1484,8 @@ class Application:
             raise ValueError("تاریخ پایان نامعتبر است.")
         if start_date is None and end_date is None:
             raise ValueError("حداقل یکی از «از تاریخ» یا «تا تاریخ» را مشخص کنید.")
-        if start_date is not None and end_date is not None:
-            if start_date > end_date:
-                raise ValueError("تاریخ شروع نباید بعد از تاریخ پایان باشد.")
-            span = (end_date - start_date).days + 1
-            if span > 366:
-                raise ValueError("بازه تاریخ حداکثر ۳۶۶ روز شمسی/میلادی متوالی مجاز است.")
+        if start_date is not None and end_date is not None and start_date > end_date:
+            raise ValueError("تاریخ شروع نباید بعد از تاریخ پایان باشد.")
         with self.mutex:
             self.preview = []
             self.preview_token = None
@@ -3191,8 +3187,6 @@ class Application:
             raise ValueError("بازه تاریخ ذخیره‌شده نامعتبر است.") from exc
         if start_d is not None and end_d is not None and start_d > end_d:
             raise ValueError("تاریخ شروع نباید بعد از تاریخ پایان باشد.")
-        if start_d is not None and end_d is not None and (end_d - start_d).days + 1 > 366:
-            raise ValueError("بازه تاریخ حداکثر ۳۶۶ روز متوالی مجاز است.")
         with self.mutex:
             if self.busy:
                 raise ValueError("عملیات دیگری در حال اجراست.")
