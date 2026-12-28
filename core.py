@@ -161,13 +161,19 @@ LIST_ROWS_JS = r"""ul => {
             const eligible=Boolean(name && /^\\d+$/.test(id) && !deleted && name !== 'ایتا' &&
                 name !== 'پیام‌های ذخیره شده' && name !== 'پیام های ذخیره شده' &&
                 !text.includes('تبلیغات') && !text.includes('پیامهای ذخیره شده'));
-            const timeNode=(
-                el.querySelector('.dialog-title-details .message-time .i18n')
-                || el.querySelector('.dialog-title-details .message-time')
-                || el.querySelector('.row-title-right-secondary.dialog-title-details .message-time .i18n')
-                || el.querySelector('.row-time, .message-time')
-            );
-            const rowTime=(timeNode?.innerText||'').replace(/\\u200c/g,'').trim();
+            const pickTime = () => {
+                const nodes = el.querySelectorAll(
+                    '.dialog-title-details .message-time .i18n, .dialog-title-details .message-time, '
+                    + '.row-title-right-secondary .message-time, .row-time, .message-time, time'
+                );
+                for (const node of nodes) {
+                    const t = (node.innerText || node.textContent || node.getAttribute('datetime') || '')
+                        .replace(/\\u200c/g, '').trim();
+                    if (t) return t;
+                }
+                return '';
+            };
+            const rowTime = pickTime();
             return {id,name,eligible,pos:Math.round(el.getBoundingClientRect().top-top),rowTime};
         })
         .filter(p=>/^-?\d+$/.test(p.id))
@@ -719,8 +725,30 @@ def try_parse_jalali_date_text(text: str) -> date | None:
         return None
 
 
+_PERSIAN_MONTHS = {
+    "فروردین": 1,
+    "اردیبهشت": 2,
+    "ارديبهشت": 2,
+    "خرداد": 3,
+    "تیر": 4,
+    "تير": 4,
+    "مرداد": 5,
+    "شهریور": 6,
+    "شهريور": 6,
+    "مهر": 7,
+    "آبان": 8,
+    "ابان": 8,
+    "آذر": 9,
+    "اذر": 9,
+    "دی": 10,
+    "دي": 10,
+    "بهمن": 11,
+    "اسفند": 12,
+}
+
+
 def infer_last_msg_date_from_list_label(label: str, ref: date | None = None) -> date | None:
-    """Parse Eitaa chat-list .message-time (e.g. ۱۴۰۴/۰۶/۱۷ or HH:MM or دیروز)."""
+    """Parse Eitaa chat-list time label (Jalali/Gregorian, HH:MM, دیروز, …)."""
     raw = norm(label)
     if not raw:
         return None
@@ -728,13 +756,69 @@ def infer_last_msg_date_from_list_label(label: str, ref: date | None = None) -> 
     jalali = try_parse_jalali_date_text(raw)
     if jalali is not None:
         return jalali
-    compact = digits_to_ascii(raw)
+    compact = digits_to_ascii(raw).replace(".", "/").replace("-", "/").strip()
     if re.fullmatch(r"\d{1,2}:\d{2}", compact):
         return ref
     if raw in ("دیروز", "ديروز"):
         return ref - timedelta(days=1)
     if raw in ("امروز",):
         return ref
+    m = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})", compact)
+    if m:
+        a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if y > 1700:
+            for day, month in ((a, b), (b, a)):
+                try:
+                    return date(y, month, day)
+                except ValueError:
+                    continue
+    m = re.fullmatch(r"(\d{4})/(\d{1,2})/(\d{1,2})", compact)
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1300 <= y <= 1500:
+            try:
+                import jdatetime as jdt
+                return jdt.date(y, mo, d).togregorian()
+            except Exception:
+                pass
+        if y > 1700:
+            try:
+                return date(y, mo, d)
+            except ValueError:
+                pass
+    m = re.fullmatch(r"(\d{1,2})/(\d{1,2})", compact)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        try:
+            import jdatetime as jdt
+            jy = jdt.date.fromgregorian(date=ref).year
+            for day, month in ((a, b), (b, a)):
+                if 1 <= month <= 12 and 1 <= day <= 31:
+                    try:
+                        return jdt.date(jy, month, day).togregorian()
+                    except ValueError:
+                        continue
+        except Exception:
+            pass
+        for day, month in ((a, b), (b, a)):
+            try:
+                return date(ref.year, month, day)
+            except ValueError:
+                continue
+    lowered = raw.replace("ی", "ي")
+    for name, month_num in _PERSIAN_MONTHS.items():
+        if name not in lowered and name.replace("ی", "ي") not in lowered:
+            continue
+        nums = re.findall(r"\d+", compact)
+        if not nums:
+            continue
+        day = int(nums[0])
+        try:
+            import jdatetime as jdt
+            jy = jdt.date.fromgregorian(date=ref).year
+            return jdt.date(jy, month_num, day).togregorian()
+        except Exception:
+            continue
     return None
 
 
@@ -1467,14 +1551,50 @@ class Application:
 
     def last_message_local_date(self, page) -> date | None:
         ts = self.last_message_unix(page)
-        if ts is None:
-            return None
-        return datetime.fromtimestamp(ts).astimezone().date()
+        if ts is not None:
+            return datetime.fromtimestamp(ts).astimezone().date()
+        try:
+            label = page.evaluate(
+                """() => {
+                    const vis = (el) => {
+                        const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                        return r.width > 4 && r.height > 4 && s.display !== 'none';
+                    };
+                    const root = document.querySelector('.bubbles-inner, .bubbles, .chat');
+                    if (!root) return '';
+                    const bubbles = [...root.querySelectorAll('.bubble')].filter(vis);
+                    for (let i = bubbles.length - 1; i >= 0; i--) {
+                        const b = bubbles[i];
+                        const t = b.querySelector('.time, .message-time, .time-inner, time');
+                        if (t) {
+                            const txt = (t.innerText || t.getAttribute('datetime') || '').trim();
+                            if (txt) return txt;
+                        }
+                    }
+                    return '';
+                }"""
+            )
+            if label:
+                return infer_last_msg_date_from_list_label(label)
+        except Exception:
+            pass
+        return None
+
+    def _return_to_chat_list(self, page, network):
+        self.dismiss_eitaa_search(page)
+        try:
+            tab = page.locator(TAB + ":visible")
+            if tab.count() >= 1 and tab.first.get_attribute("aria-selected") != "true":
+                tab.first.click(timeout=6000)
+        except Exception:
+            pass
+        page.wait_for_timeout(280)
+        self.check(page, network)
 
     def _collect_all_personal_chats(self, page, network):
         """Scroll personal tab and return {peer_id: {id,name,rowTime,...}}."""
         chats = self.ensure_personal_tab(page, network)
-        chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
+        self._personal_chat_list_scroll_top(page, chats, hard=True)
         collected = {}
         idle_since = None
         restarted = False
@@ -1506,6 +1626,16 @@ class Application:
             break
         return collected, chats
 
+    def _personal_chat_list_scroll_top(self, page, chats, *, hard: bool = False):
+        """Reset virtual chat list to newest-first (تا); repeat if DOM was still settling."""
+        for attempt in range(3 if hard else 2):
+            chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
+            page.wait_for_timeout(420 if attempt else 280)
+            measured = chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "measure"})
+            if measured and measured.get("after", 1) <= 1:
+                return
+        self.log("فهرست شخصی به بالا برگردانده شد.")
+
     def _date_range_msg_day_in_chat(self, page, network, chats, person: dict) -> date | None:
         try:
             chat = self.resolve_chat_row(page, network, chats, person, search_name=None)
@@ -1524,8 +1654,11 @@ class Application:
                 return None
         page.wait_for_timeout(320)
         if self._peer_send_block_reason(page, person["id"]):
+            self._return_to_chat_list(page, network)
             return None
-        return self.last_message_local_date(page)
+        msg_day = self.last_message_local_date(page)
+        self._return_to_chat_list(page, network)
+        return msg_day
 
     def _match_personal_chats_for_date_range(
         self,
@@ -1614,6 +1747,14 @@ class Application:
         range_label = format_date_range_filter(start_date, end_date)
 
         def action(page, network):
+            self.personal(page, network)
+            if start_date is not None or end_date is not None:
+                parts = []
+                if start_date is not None:
+                    parts.append(f"از={format_jalali_date(start_date)} ({start_date.isoformat()})")
+                if end_date is not None:
+                    parts.append(f"تا={format_jalali_date(end_date)} ({end_date.isoformat()})")
+                self.log("بازهٔ انتخاب‌شده: " + " · ".join(parts))
             collected, chats = self._collect_all_personal_chats(page, network)
             self.log(
                 f"فهرست شخصی: {len(collected)} گفتگو. "
@@ -1626,6 +1767,14 @@ class Application:
                 note = ""
                 if skipped_no_ts:
                     note = f" ({skipped_no_ts} گفتگو بدون زمان قابل‌خواندن)"
+                samples = [
+                    (row.get("name"), row.get("rowTime"))
+                    for row in list(collected.values())[:10]
+                ]
+                if samples:
+                    self.log("نمونهٔ زمان روی فهرست (نام، زمان): " + " · ".join(
+                        f"{n or '?'}={t or '—'}" for n, t in samples
+                    ))
                 raise RuntimeError(
                     f"هیچ گفتگویی با آخرین پیام در بازه {range_label} پیدا نشد.{note}"
                 )
@@ -3708,21 +3857,24 @@ class Application:
 
         def action(page, network):
             self.personal(page, network)
-            history = self.previous_statuses(self.state.get("fingerprint"))
+            prior_same_text = self.previous_statuses(self.state.get("fingerprint"))
             skip = {r["id"] for r in self.state["recipients"] if r["status"] in ("submitted", "cancelled")}
-            skip.update(pid for pid, st in history.items() if st in ("submitted", "uncertain"))
             skip.update(self.blocked_ids())
-            history_skip = len(skip)
-            if history_skip:
-                self.log(f"طبق سابقه و مسدودی، {history_skip} گفتگو رد می‌شود.")
+            blocked_n = len(self.blocked_ids())
+            if prior_same_text:
+                self.log(
+                    f"{len(prior_same_text)} گفتگو با همین متن در کمپین‌های قبل ارسال شده؛ "
+                    f"برای ارسال بازهٔ تاریخ دوباره به آن‌ها هم پیام می‌رود."
+                )
+            if blocked_n:
+                self.log(f"{blocked_n} مخاطب مسدود در برنامه رد می‌شوند.")
             range_label = format_date_range_filter(start_d, end_d)
             self.log(
                 f"پیمایش فهرست از سمت «تا» به «از»: {range_label} "
                 f"(جدید در بالا → قدیمی‌تر با اسکرول پایین)."
             )
             chats = self.ensure_personal_tab(page, network)
-            chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
-            page.wait_for_timeout(400)
+            self._personal_chat_list_scroll_top(page, chats, hard=True)
             today_ref = datetime.now().astimezone().date()
             passed_new = set()
             idle_since = None
@@ -3730,6 +3882,9 @@ class Application:
             sent_here = 0
             in_range_zone = False
             stop_reason = None
+            seek_scrolls = 0
+            loop_guard = 0
+            max_loop = 1200
 
             def rows_top_to_old(batch):
                 return sorted(
@@ -3737,8 +3892,15 @@ class Application:
                     key=lambda r: r.get("pos", 0),
                 )
 
+            def scroll_at_bottom(offset):
+                return (
+                    offset is not None
+                    and offset.get("max", 0) > 8
+                    and offset.get("after", 0) >= offset.get("max", 0) - 2
+                )
+
             def pick_next(batch):
-                """Return (row|None, action) action: send | verify | scroll | stop."""
+                """Return (row|None, action): send | verify | scroll | stop | missed."""
                 verify_row = None
                 saw_too_old = False
                 for row in rows_top_to_old(batch):
@@ -3750,6 +3912,8 @@ class Application:
                         passed_new.add(pid)
                         continue
                     if kind == "too_old":
+                        if not in_range_zone:
+                            return None, "missed"
                         saw_too_old = True
                         passed_new.add(pid)
                         continue
@@ -3764,10 +3928,22 @@ class Application:
                 return None, "scroll"
 
             while stop_reason is None:
+                loop_guard += 1
+                if loop_guard > max_loop:
+                    stop_reason = "guard"
+                    self.log("حداکثر گام پیمایش فهرست؛ ارسال بازه متوقف شد.")
+                    break
                 self.check(page, network)
                 chats = self.ensure_personal_tab(page, network, wait_list=False)
                 batch = chats.evaluate(LIST_ROWS_JS) or []
                 nxt, step = pick_next(batch)
+                if step == "missed":
+                    stop_reason = "empty"
+                    self.log(
+                        f"به پیوی‌های قدیمی‌تر از «از» رسیدیم ولی کسی در بازه {range_label} "
+                        f"نبود؛ دیگر اسکرول نمی‌شود."
+                    )
+                    break
                 if step == "stop":
                     stop_reason = "start"
                     self.log("به تاریخ «از» (قدیمی‌تر از بازه) رسیدیم؛ پایان ارسال بازه.")
@@ -3852,27 +4028,61 @@ class Application:
                     restarted = False
                     page.wait_for_timeout(180)
                     continue
+                eligible_vis = [r for r in batch if r.get("eligible")]
+                if eligible_vis and all(r["id"] in skip for r in eligible_vis):
+                    if not in_range_zone:
+                        stop_reason = "history"
+                        self.log(
+                            "همهٔ گفتگوهای visible قبلاً با همین متن ارسال شده‌اند یا مسدودند؛ "
+                            "برای همین بازه پیوی باز نمی‌شود."
+                        )
+                        break
                 offset = chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "advance", "stride": 0.55})
                 moved = offset is not None and offset["after"] > offset["before"] + 0.5
+                if not in_range_zone:
+                    seek_scrolls += 1
+                    if scroll_at_bottom(offset):
+                        stop_reason = "empty"
+                        self.log(
+                            f"انتهای فهرست شخصی بدون یافتن کسی در بازه {range_label}."
+                        )
+                        break
+                    if seek_scrolls > 320:
+                        stop_reason = "empty"
+                        self.log("جستجو در فهرست خیلی طول شد؛ احتمالاً پیویی در این بازه نیست.")
+                        break
                 if moved:
                     idle_since = None
                     page.wait_for_timeout(280)
+                    if not in_range_zone and seek_scrolls % 18 == 1:
+                        sample = next(
+                            (
+                                r
+                                for r in rows_top_to_old(batch)
+                                if r.get("eligible") and r["id"] not in skip
+                            ),
+                            None,
+                        )
+                        if sample:
+                            self.log(
+                                f"اسکرول به سمت «از»… نمونه: {sample.get('name', '')} "
+                                f"({sample.get('rowTime', '')})"
+                            )
                     continue
                 if idle_since is None:
                     idle_since = time.monotonic()
                     if in_range_zone:
                         self.log("انتهای بخش فعلی فهرست؛ منتظر ردیف تازه یا پایان…")
                     else:
-                        self.log("اسکرول برای رسیدن به اولین گفتگو در محدودهٔ «تا»…")
-                if time.monotonic() - idle_since < 8:
-                    page.wait_for_timeout(500)
+                        self.log("منتظر بارگذاری ردیف بعدی فهرست…")
+                if time.monotonic() - idle_since < 6:
+                    page.wait_for_timeout(450)
                     continue
-                if not restarted:
+                if not restarted and in_range_zone:
                     restarted = True
                     idle_since = None
-                    self.log("یک‌بار از بالای فهرست دوباره اسکن می‌شود (از سمت «تا»)…")
-                    chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
-                    page.wait_for_timeout(400)
+                    self.log("یک‌بار از بالای فهرست دوباره اسکن می‌شود (جستجوی جامانده در بازه)…")
+                    self._personal_chat_list_scroll_top(page, chats, hard=True)
                     continue
                 if not in_range_zone:
                     stop_reason = "empty"
@@ -3885,10 +4095,11 @@ class Application:
             if sent_here == 0:
                 if stop_reason == "empty":
                     self.log(f"در فهرست، گفتگویی در بازه {range_label} پیدا نشد.")
-                elif history_skip:
+                elif stop_reason == "history":
+                    pass
+                else:
                     self.log(
-                        "هیچ ارسال جدیدی انجام نشد؛ گیرندگان بازه قبلاً با همین متن ارسال شده‌اند "
-                        "یا مسدودند."
+                        "اگر مطمئن هستید کسی در بازه هست، «دریافت گیرندگان» با همان تاریخ را بزنید."
                     )
             self.log(f"ارسال بازه تاریخ تمام شد. {sent_here} پیام ارسال شد.")
             self.log(summary)
