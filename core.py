@@ -289,8 +289,21 @@ PERSONAL_LIST_ROWS_PAGE_JS = r"""() => {
 }"""
 # پیمایش سریع فهرست شخصی برای بازهٔ تاریخ: صدها اسکرول در یک فراخوانی، بدون باز کردن چت.
 PERSONAL_DATE_SCAN_JS = r"""async (opts) => {
-    const ul = document.querySelector('ul[aria-label="Chats: شخصی"]');
-    if (!ul) return {error: 'no-list'};
+    const personalList = () => {
+        const fid = String(opts.filterId || '10');
+        const tab = document.querySelector(`[role="tab"][data-filter-id="${fid}"]`)
+            || document.querySelector(`.menu-horizontal-div-item[data-filter-id="${fid}"]`);
+        if (!tab || tab.getAttribute('aria-selected') !== 'true') return null;
+        const ul = document.querySelector('ul[aria-label="Chats: شخصی"]');
+        if (!ul) return null;
+        const r = ul.getBoundingClientRect();
+        const s = getComputedStyle(ul);
+        if (r.height < 20 || r.width < 20 || s.display === 'none' || s.visibility === 'hidden') return null;
+        return ul;
+    };
+    const ul = personalList();
+    // تب «همه» یا فهرست پنهان را اسکرول نکن؛ وگرنه جایگاه بازه از دست می‌رود.
+    if (!ul) return {needPersonal: true, rows: [], steps: 0};
     let e = ul, fallback = null, scroller = null;
     while (e && e !== document.documentElement) {
         if (e.clientHeight > 0 && /auto|scroll|overlay/.test(getComputedStyle(e).overflowY)) {
@@ -360,6 +373,13 @@ PERSONAL_DATE_SCAN_JS = r"""async (opts) => {
     const limit = opts.limit || 1;
     let steps = 0, seen = 0, reachedOlder = false, bottom = false;
     const maxScroll = () => Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    if (opts.keepScroll > 1 && scroller.scrollTop + 8 < opts.keepScroll) {
+        for (let i = 0; i < 8 && maxScroll() + 1 < opts.keepScroll; i++) {
+            await new Promise((r) => setTimeout(r, 40));
+        }
+        scroller.scrollTo({top: Math.min(maxScroll(), opts.keepScroll), behavior: 'instant'});
+        await new Promise((r) => setTimeout(r, 40));
+    }
     const skeletonCount = () => [...ul.querySelectorAll('[class*="skeleton"], [class*="placeholder"], .is-loading')]
         .filter((el) => el.getBoundingClientRect().height > 4 && getComputedStyle(el).display !== 'none').length;
     for (; steps < (opts.maxSteps || 250); steps++) {
@@ -2074,6 +2094,39 @@ class Application:
         for _ in range(repeats):
             chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
             page.wait_for_timeout(400)
+
+    def _restore_personal_scroll(self, page, chats, scroll_top: float):
+        """Put the personal list back where the date-range walk left it."""
+        target = max(0.0, float(scroll_top))
+        last = None
+        for _ in range(10):
+            last = self._personal_chat_scroll(page, chats, mode="seek", target=target)
+            if not last:
+                page.wait_for_timeout(120)
+                continue
+            after = float(last.get("after") or 0)
+            maximum = float(last.get("max") or 0)
+            goal = min(target, maximum)
+            if maximum + 1 >= target and abs(after - goal) <= 4:
+                return last
+            page.wait_for_timeout(120)
+        return last
+
+    def _rejoin_personal_list(self, page, network, scroll_top):
+        """Stay on the personal tab and keep the list at the current date-range offset."""
+        try:
+            on_personal = bool(page.evaluate(PERSONAL_TAB_SELECTED_JS))
+        except Exception:
+            on_personal = False
+        if not on_personal:
+            self.log("بعد از ارسال به تب شخصی برگشتیم؛ از همان جا پیوی بعدی ارسال می‌شود.")
+            chats = self.ensure_personal_tab(page, network, wait_list=False)
+            page.wait_for_timeout(180)
+        else:
+            chats = self._resolve_personal_chats(page)
+        if scroll_top is not None and float(scroll_top) > 1:
+            self._restore_personal_scroll(page, chats, float(scroll_top))
+        return chats
 
     def _date_range_msg_day_in_chat(self, page, network, chats, person: dict) -> date | None:
         try:
@@ -4608,21 +4661,37 @@ class Application:
         unknown_logged = 0
         bottom_since = None
         total_steps = 0
+        list_scroll = None
+        personal_misses = 0
         while True:
             self.check(page, network)
+            if mutates_list and list_scroll is not None:
+                chats = self._rejoin_personal_list(page, network, list_scroll)
             res = page.evaluate(
                 PERSONAL_DATE_SCAN_JS,
                 {
                     "start": start_ymd,
                     "end": end_ymd,
                     "refYear": ref_year,
+                    "filterId": PERSONAL_FILTER_ID,
                     "maxSteps": 250,
                     "limit": 1 if mutates_list else 60,
                     "stride": 1.1,
+                    "keepScroll": list_scroll if mutates_list and list_scroll else 0,
                 },
             ) or {}
+            if res.get("needPersonal"):
+                personal_misses += 1
+                if personal_misses > 8:
+                    raise RuntimeError("تب شخصی بعد از ارسال دوباره فعال نشد.")
+                chats = self._rejoin_personal_list(page, network, list_scroll)
+                page.wait_for_timeout(220)
+                continue
+            personal_misses = 0
             if res.get("error"):
                 raise RuntimeError("فهرست شخصی ایتا در دسترس نیست: " + str(res["error"]))
+            if res.get("after") is not None:
+                list_scroll = res.get("after")
             total_steps += int(res.get("steps") or 0)
             rows = res.get("rows") or []
             for row in rows:
@@ -4646,8 +4715,14 @@ class Application:
                     continue
                 if kind != "in_range":
                     continue
-                chats = self.ensure_personal_tab(page, network, wait_list=False)
+                if mutates_list:
+                    chats = self._rejoin_personal_list(page, network, list_scroll)
+                else:
+                    chats = self.ensure_personal_tab(page, network, wait_list=False)
                 on_in_range(row, chats)
+                if mutates_list:
+                    # ارسال، فهرست را به تب «همه» و بالای لیست برمی‌گرداند؛ همان جایگاه حفظ شود.
+                    chats = self._rejoin_personal_list(page, network, list_scroll)
                 handled += 1
                 bottom_since = None
             if res.get("reachedOlder"):
@@ -4885,10 +4960,12 @@ class Application:
         for attempt in range(3):
             self.check(page, network)
             self.close_media_dialog(page)
-            try:
-                page.keyboard.press("Escape")
-            except Exception:
-                pass
+            # Escape در بازهٔ تاریخ تب را از «شخصی» به «همه» برمی‌گرداند و اسکرول از نو شروع می‌شود.
+            if (self.state or {}).get("source") != "walk_date_range":
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
             page.wait_for_timeout(60 if attempt else 0)
             try:
                 current_chat.click(timeout=3500, force=True)
@@ -5598,10 +5675,12 @@ class Application:
             count = scoped.count()
             if count >= 1:
                 row = scoped.first
-                try:
-                    row.scroll_into_view_if_needed(timeout=2500)
-                except Exception:
-                    pass
+                # scrollIntoView روی ردیف، نوار تب را به «همه» برمی‌گرداند و فهرست از بالا شروع می‌شود.
+                if (self.state or {}).get("source") != "walk_date_range":
+                    try:
+                        row.scroll_into_view_if_needed(timeout=2500)
+                    except Exception:
+                        pass
                 if count > 1:
                     self.log(f"چند ردیف برای {label} در فهرست دیده شد؛ اولین ردیف قابل مشاهده انتخاب شد.")
                 self._raise_if_peer_blocked(page, peer_id, row)
