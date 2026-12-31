@@ -8,12 +8,16 @@ import hashlib
 import json
 import mimetypes
 import os
+import queue
 import re
 import secrets
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -158,6 +162,7 @@ CHAT_LIST_SCROLL_JS = """(ul, options) => {
     const maximum=Math.max(0,scroller.scrollHeight-scroller.clientHeight);
     let next=prev;
     if (options.mode==='top') next=0;
+    else if (options.mode==='bottom') next=maximum;
     else if (options.mode==='seek') next=Math.max(0,Math.min(maximum,options.target));
     else if (options.mode==='advance') next=Math.min(maximum,prev+Math.max(1,scroller.clientHeight*(options.stride||0.55)));
     if (next!==prev) scroller.scrollTo({top:next,behavior:'instant'});
@@ -175,13 +180,24 @@ LIST_ROWS_JS = r"""ul => {
                 name !== 'پیام‌های ذخیره شده' && name !== 'پیام های ذخیره شده' &&
                 !text.includes('تبلیغات') && !text.includes('پیامهای ذخیره شده'));
             const pickTime = () => {
+                // تاریخ آخرین پیام ردیف: div.row-title.row-title-right.row-title-right-secondary.dialog-title-details
+                //   > span.message-time > span.i18n  (مثل ۱۴۰۳/۰۸/۸)
+                const preferred = el.querySelector(
+                    '.row-title-right-secondary.dialog-title-details .message-time .i18n, '
+                    + '.dialog-title-details .message-time .i18n'
+                );
+                if (preferred) {
+                    const t = (preferred.innerText || preferred.textContent || '')
+                        .replace(/\u200c/g, '').trim();
+                    if (t) return t;
+                }
                 const nodes = el.querySelectorAll(
                     '.dialog-title-details .message-time .i18n, .dialog-title-details .message-time, '
                     + '.row-title-right-secondary .message-time, .row-time, .message-time, time'
                 );
                 for (const node of nodes) {
                     const t = (node.innerText || node.textContent || node.getAttribute('datetime') || '')
-                        .replace(/\\u200c/g, '').trim();
+                        .replace(/\u200c/g, '').trim();
                     if (t) return t;
                 }
                 return '';
@@ -242,6 +258,15 @@ PERSONAL_LIST_ROWS_PAGE_JS = r"""() => {
                 && !text.includes('تبلیغات') && !text.includes('پیامهای ذخیره شده')
             );
             const pickTime = () => {
+                const preferred = el.querySelector(
+                    '.row-title-right-secondary.dialog-title-details .message-time .i18n, '
+                    + '.dialog-title-details .message-time .i18n'
+                );
+                if (preferred) {
+                    const t = (preferred.innerText || preferred.textContent || '')
+                        .replace(/\u200c/g, '').trim();
+                    if (t) return t;
+                }
                 const nodes = el.querySelectorAll(
                     '.dialog-title-details .message-time .i18n, .dialog-title-details .message-time, '
                     + '.row-title-right-secondary .message-time, .row-time, .message-time, time'
@@ -261,6 +286,141 @@ PERSONAL_LIST_ROWS_PAGE_JS = r"""() => {
         })
         .filter((p) => userPeer(p.id))
         .sort((a, b) => a.pos - b.pos);
+}"""
+# پیمایش سریع فهرست شخصی برای بازهٔ تاریخ: صدها اسکرول در یک فراخوانی، بدون باز کردن چت.
+PERSONAL_DATE_SCAN_JS = r"""async (opts) => {
+    const ul = document.querySelector('ul[aria-label="Chats: شخصی"]');
+    if (!ul) return {error: 'no-list'};
+    let e = ul, fallback = null, scroller = null;
+    while (e && e !== document.documentElement) {
+        if (e.clientHeight > 0 && /auto|scroll|overlay/.test(getComputedStyle(e).overflowY)) {
+            if (!fallback) fallback = e;
+            if (e.scrollHeight > e.clientHeight + 1) { scroller = e; break; }
+        }
+        e = e.parentElement;
+    }
+    scroller = scroller || fallback;
+    if (!scroller) return {error: 'no-scroller'};
+    const skip = window.__eitaaSkip || new Set();
+    const faDigits = '۰۱۲۳۴۵۶۷۸۹';
+    const toAscii = (s) => (s || '').replace(/[۰-۹]/g, (d) => String(faDigits.indexOf(d)));
+    // مقایسه دقیق: ابتدا سال، سپس ماه، سپس روز.
+    const ymdOf = (raw) => {
+        const t = toAscii((raw || '').replace(/\u200c/g, '')).trim();
+        const m = t.match(/(\d{4})[\/.-](\d{1,2})[\/.-](\d{1,2})/);
+        if (m) {
+            const y = +m[1], mo = +m[2], d = +m[3];
+            if (y >= 1300 && y <= 1500) return [y, mo, d];
+            if (y > 1700) return [y - (mo > 3 || (mo === 3 && d >= 21) ? 621 : 622), 1, 1];
+        }
+        return [opts.refYear, 12, 31];
+    };
+    const cmp = (a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] !== b[1] ? a[1] - b[1] : a[2] - b[2]);
+    const pickTime = (el) => {
+        const pref = el.querySelector(
+            '.row-title-right-secondary.dialog-title-details .message-time .i18n, '
+            + '.dialog-title-details .message-time .i18n'
+        );
+        if (pref) {
+            const t = (pref.innerText || pref.textContent || '').replace(/\u200c/g, '').trim();
+            if (t) return t;
+        }
+        const nodes = el.querySelectorAll(
+            '.dialog-title-details .message-time .i18n, .dialog-title-details .message-time, '
+            + '.row-title-right-secondary .message-time, .row-time, .message-time, time'
+        );
+        for (const n of nodes) {
+            const t = (n.innerText || n.textContent || n.getAttribute('datetime') || '')
+                .replace(/\u200c/g, '').trim();
+            if (t) return t;
+        }
+        return '';
+    };
+    const readBatch = () => {
+        const top = ul.getBoundingClientRect().top;
+        return [...ul.querySelectorAll('a.chatlist-chat[data-peer-id]')]
+            .filter((el) => el.getBoundingClientRect().height > 0)
+            .map((el) => {
+                const id = el.getAttribute('data-peer-id') || '';
+                const title = el.querySelector('.peer-title');
+                const name = (title?.innerText || title?.textContent || '').replace(/\u200c/g, '').trim();
+                const text = (el.innerText || '').replace(/\u200c/g, '');
+                const eligible = Boolean(
+                    /^[1-9]\d*$/.test(id) && name && name !== 'ایتا'
+                    && name !== 'پیام‌های ذخیره شده' && name !== 'پیام های ذخیره شده'
+                    && !text.includes('تبلیغات') && !text.includes('پیامهای ذخیره شده')
+                );
+                return {id, name, eligible, rowTime: pickTime(el), pos: Math.round(el.getBoundingClientRect().top - top)};
+            })
+            .filter((r) => r.eligible && !skip.has(r.id))
+            .sort((a, b) => a.pos - b.pos);
+    };
+    const found = [];
+    const emitted = new Set();
+    const limit = opts.limit || 1;
+    let steps = 0, seen = 0, reachedOlder = false, bottom = false;
+    const maxScroll = () => Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const skeletonCount = () => [...ul.querySelectorAll('[class*="skeleton"], [class*="placeholder"], .is-loading')]
+        .filter((el) => el.getBoundingClientRect().height > 4 && getComputedStyle(el).display !== 'none').length;
+    for (; steps < (opts.maxSteps || 250); steps++) {
+        let batch = readBatch();
+        if (batch.length === 0 && skeletonCount() > 0) {
+            // اسکلتون‌ها هنوز لود نشده‌اند؛ جلو نرویم تا ردیف‌ها پر شوند.
+            let waited = 0;
+            while (waited < 3000 && skeletonCount() > 0 && readBatch().length === 0) {
+                await new Promise((r) => setTimeout(r, 150));
+                waited += 150;
+            }
+            batch = readBatch();
+            if (batch.length === 0) {
+                return {rows: found, steps, seen, waiting: true, skeletons: skeletonCount(), max: maxScroll(), after: scroller.scrollTop};
+            }
+        }
+        if (batch.some((r) => !r.rowTime)) {
+            await new Promise((r) => setTimeout(r, 150));
+            batch = readBatch();
+        }
+        seen += batch.length;
+        // فهرست تازه‌تر→قدیمی‌تر است؛ اول فقط آخرین (قدیمی‌ترین) ردیف صفحه را چک می‌کنیم.
+        const oldest = batch[batch.length - 1];
+        const oldestD = oldest ? ymdOf(oldest.rowTime) : null;
+        // به محض رسیدن به «از» متوقف می‌شویم (نیازی به چند صفحه تحمل نیست).
+        if (oldestD && opts.start && cmp(oldestD, opts.start) < 0) { reachedOlder = true; break; }
+        if (oldestD && opts.end && cmp(oldestD, opts.end) > 0) {
+            // همهٔ ردیف‌های این صفحه جدیدتر از «تا»اند؛ یک‌جا رد می‌شوند بدون بررسی تک‌تک.
+            for (const r of batch) skip.add(r.id);
+        } else {
+            // قدیمی‌ترین ردیف در بازه است؛ به سمت بالا (تازه‌ترها) بررسی می‌کنیم و
+            // به‌محض رسیدن به اولین ردیف جدیدتر از «تا»، بقیهٔ بالاترها را یک‌جا رد می‌کنیم.
+            for (let i = batch.length - 1; i >= 0; i--) {
+                const r = batch[i];
+                const d = ymdOf(r.rowTime);
+                if (opts.end && cmp(d, opts.end) > 0) {
+                    for (let j = 0; j <= i; j++) skip.add(batch[j].id);
+                    break;
+                }
+                if (opts.start && cmp(d, opts.start) < 0) { skip.add(r.id); continue; }
+                if (emitted.has(r.id)) continue;
+                emitted.add(r.id);
+                skip.add(r.id);
+                found.push(r);
+                if (found.length >= limit) break;
+            }
+        }
+        if (found.length >= limit || reachedOlder) {
+            return {rows: found, steps, seen, reachedOlder, bottom, max: maxScroll(), after: scroller.scrollTop};
+        }
+        const before = scroller.scrollTop;
+        const max = maxScroll();
+        if (before >= max - 2) {
+            await new Promise((r) => setTimeout(r, 35));
+            if (maxScroll() <= max + 1) { bottom = true; break; }
+        } else {
+            scroller.scrollTo({top: Math.min(max, before + Math.max(1, scroller.clientHeight * (opts.stride || 1.1))), behavior: 'instant'});
+            await new Promise((r) => setTimeout(r, 4));
+        }
+    }
+    return {rows: found, steps, seen, reachedOlder, bottom, max: maxScroll(), after: scroller.scrollTop};
 }"""
 PERSONAL_CHAT_SCROLL_PAGE_JS = r"""(options) => {
     const userPeer = (id) => /^[1-9]\d*$/.test(String(id || ''));
@@ -867,32 +1027,21 @@ _PERSIAN_MONTHS = {
 }
 
 
+def _is_time_only_label(compact: str) -> bool:
+    """HH:MM در فهرست یعنی پیام امروز (روز جاری)، بدون سال/ماه/روز صریح."""
+    return bool(re.match(r"\d{1,2}:\d{2}(?!\d)", compact))
+
+
 def infer_last_msg_date_from_list_label(label: str, ref: date | None = None) -> date | None:
     """Parse Eitaa chat-list time label (Jalali/Gregorian, HH:MM, دیروز, …)."""
     raw = norm(label)
     if not raw:
         return None
     ref = ref or datetime.now().astimezone().date()
-    jalali = try_parse_jalali_date_text(raw)
-    if jalali is not None:
-        return jalali
     compact = digits_to_ascii(raw).replace(".", "/").replace("-", "/").strip()
-    if re.fullmatch(r"\d{1,2}:\d{2}", compact):
-        return ref
-    if raw in ("دیروز", "ديروز"):
-        return ref - timedelta(days=1)
-    if raw in ("امروز",):
-        return ref
-    m = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})", compact)
-    if m:
-        a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        if y > 1700:
-            for day, month in ((a, b), (b, a)):
-                try:
-                    return date(y, month, day)
-                except ValueError:
-                    continue
-    m = re.fullmatch(r"(\d{4})/(\d{1,2})/(\d{1,2})", compact)
+    # سال ۴ رقمی تعیین‌کنندهٔ تقویم است: ۱۳xx–۱۵xx شمسی، ۱۷xx به بعد میلادی.
+    # برچسب فهرست گاهی تاریخ به‌همراه ساعت هم هست (مثل «۱۴۰۳/۰۸/۸ ۱۱:۲۰»).
+    m = re.match(r"(\d{4})/(\d{1,2})/(\d{1,2})(?!\d)", compact)
     if m:
         y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
         if 1300 <= y <= 1500:
@@ -901,11 +1050,39 @@ def infer_last_msg_date_from_list_label(label: str, ref: date | None = None) -> 
                 return jdt.date(y, mo, d).togregorian()
             except Exception:
                 pass
-        if y > 1700:
+        elif y > 1700:
             try:
                 return date(y, mo, d)
             except ValueError:
                 pass
+    jalali = try_parse_jalali_date_text(raw)
+    if jalali is not None:
+        return jalali
+    if _is_time_only_label(compact):
+        return ref
+    if raw in ("دیروز", "ديروز"):
+        return ref - timedelta(days=1)
+    if raw in ("امروز",):
+        return ref
+    m = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})", compact)
+    if m:
+        a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1300 <= y <= 1500:
+            try:
+                import jdatetime as jdt
+                for mo, day in ((a, b), (b, a)):
+                    try:
+                        return jdt.date(y, mo, day).togregorian()
+                    except ValueError:
+                        continue
+            except ImportError:
+                pass
+        if y > 1700:
+            for day, month in ((a, b), (b, a)):
+                try:
+                    return date(y, month, day)
+                except ValueError:
+                    continue
     m = re.fullmatch(r"(\d{1,2})/(\d{1,2})", compact)
     if m:
         a, b = int(m.group(1)), int(m.group(2))
@@ -929,82 +1106,22 @@ def infer_last_msg_date_from_list_label(label: str, ref: date | None = None) -> 
     for name, month_num in _PERSIAN_MONTHS.items():
         if name not in lowered and name.replace("ی", "ي") not in lowered:
             continue
-        nums = re.findall(r"\d+", compact)
-        if not nums:
+        nums = [int(x) for x in re.findall(r"\d+", compact)]
+        year_nums = [x for x in nums if 1300 <= x <= 1500 or x > 1700]
+        day_nums = [x for x in nums if x not in year_nums]
+        if not day_nums:
             continue
-        day = int(nums[0])
+        day = day_nums[0]
         try:
             import jdatetime as jdt
-            jy = jdt.date.fromgregorian(date=ref).year
+            jy = year_nums[0] if year_nums else jdt.date.fromgregorian(date=ref).year
             return jdt.date(jy, month_num, day).togregorian()
         except Exception:
             continue
+    # برچسب‌های نسبی («چند دقیقه پیش»، «دیروز ساعت …»، «۲ هفته پیش») روزهای اخیرند.
+    if any(k in raw for k in ("پیش", "پيش", "دقیقه", "دقيقه", "ساعت", "هفته", "ماه پیش", "سال پیش")):
+        return ref
     return None
-
-
-def _jalali_years_spanning(
-    start_date: date | None,
-    end_date: date | None,
-    ref: date,
-) -> list[int]:
-    try:
-        import jdatetime as jdt
-    except ImportError:
-        return []
-    if start_date is not None and end_date is not None:
-        ys = jdt.date.fromgregorian(date=start_date).year
-        ye = jdt.date.fromgregorian(date=end_date).year
-        return list(range(min(ys, ye), max(ys, ye) + 1))
-    if start_date is not None:
-        y = jdt.date.fromgregorian(date=start_date).year
-        return [y - 1, y, y + 1]
-    if end_date is not None:
-        y = jdt.date.fromgregorian(date=end_date).year
-        return [y - 1, y, y + 1]
-    return [jdt.date.fromgregorian(date=ref).year]
-
-
-def _partial_label_jalali_candidates(raw: str, jalali_years: list[int]) -> list[date]:
-    compact = digits_to_ascii(norm(raw)).replace(".", "/").replace("-", "/").strip()
-    if not jalali_years:
-        return []
-    try:
-        import jdatetime as jdt
-    except ImportError:
-        return []
-    out: list[date] = []
-    m = re.fullmatch(r"(\d{1,2})/(\d{1,2})", compact)
-    if m:
-        a, b = int(m.group(1)), int(m.group(2))
-        for jy in jalali_years:
-            for day, month in ((a, b), (b, a)):
-                if 1 <= month <= 12 and 1 <= day <= 31:
-                    try:
-                        out.append(jdt.date(jy, month, day).togregorian())
-                    except ValueError:
-                        continue
-    lowered = norm(raw).replace("ی", "ي")
-    for name, month_num in _PERSIAN_MONTHS.items():
-        key = name.replace("ی", "ي")
-        if name not in lowered and key not in lowered:
-            continue
-        nums = re.findall(r"\d+", compact)
-        if not nums:
-            continue
-        day = int(nums[0])
-        for jy in jalali_years:
-            try:
-                out.append(jdt.date(jy, month_num, day).togregorian())
-            except ValueError:
-                continue
-        break
-    seen: set[date] = set()
-    uniq: list[date] = []
-    for d in out:
-        if d not in seen:
-            seen.add(d)
-            uniq.append(d)
-    return uniq
 
 
 def msg_day_for_date_range_filter(
@@ -1013,42 +1130,9 @@ def msg_day_for_date_range_filter(
     start_date: date | None,
     end_date: date | None,
 ) -> date | None:
-    """Map list time text to a calendar day for range check (inclusive از..تا, not one exact day)."""
+    """Map list time text to its real calendar day (year-less labels are from the current year)."""
     ref = ref or datetime.now().astimezone().date()
-    raw = norm(list_label or "")
-    if not raw:
-        return None
-    compact = digits_to_ascii(raw)
-    if re.fullmatch(r"\d{1,2}:\d{2}", compact):
-        return ref
-    if raw in ("دیروز", "ديروز"):
-        return ref - timedelta(days=1)
-    if raw in ("امروز",):
-        return ref
-    norm_path = digits_to_ascii(raw).replace(".", "/").replace("-", "/")
-    if re.search(r"\d{4}", norm_path):
-        return infer_last_msg_date_from_list_label(raw, ref)
-    years = _jalali_years_spanning(start_date, end_date, ref)
-    candidates = _partial_label_jalali_candidates(raw, years)
-    if not candidates:
-        return infer_last_msg_date_from_list_label(raw, ref)
-    lo, hi = start_date, end_date
-    in_range = [
-        c
-        for c in candidates
-        if (lo is None or c >= lo) and (hi is None or c <= hi)
-    ]
-    if in_range:
-        return in_range[0]
-
-    def distance_outside(c: date) -> int:
-        if lo is not None and c < lo:
-            return (lo - c).days
-        if hi is not None and c > hi:
-            return (c - hi).days
-        return 0
-
-    return min(candidates, key=distance_outside)
+    return infer_last_msg_date_from_list_label(list_label, ref)
 
 
 def msg_day_matches_date_filter(
@@ -1065,7 +1149,7 @@ def msg_day_matches_date_filter(
     if start_date is not None and end_date is not None and start_date > end_date:
         return False
     compact = digits_to_ascii(norm(list_label or ""))
-    is_time_only = bool(re.fullmatch(r"\d{1,2}:\d{2}", compact))
+    is_time_only = _is_time_only_label(compact)
     if msg_day is None and not is_time_only:
         return False
     if is_time_only:
@@ -1102,6 +1186,35 @@ def row_last_msg_in_date_range(
     )
 
 
+def _fast_year_classify(
+    label: str,
+    start_date: date | None,
+    end_date: date | None,
+) -> str | None:
+    """سال صریح ۴ رقمی بیرون از بازه را بی‌نیاز از بررسی ماه/روز رد می‌کند."""
+    m = re.search(r"(?<!\d)(\d{4})(?!\d)", digits_to_ascii(norm(label or "")))
+    if not m:
+        return None
+    y = int(m.group(1))
+    if y > 1700:
+        if end_date is not None and y > end_date.year:
+            return "too_new"
+        if start_date is not None and y < start_date.year:
+            return "too_old"
+        return None
+    if not (1300 <= y <= 1500):
+        return None
+    try:
+        import jdatetime as jdt
+    except ImportError:
+        return None
+    if end_date is not None and y > jdt.date.fromgregorian(date=end_date).year:
+        return "too_new"
+    if start_date is not None and y < jdt.date.fromgregorian(date=start_date).year:
+        return "too_old"
+    return None
+
+
 def classify_row_date_for_range(
     row: dict,
     start_date: date | None,
@@ -1110,6 +1223,9 @@ def classify_row_date_for_range(
 ) -> str:
     """in_range | too_new | too_old | unknown — list is newest-first, older when scrolling down."""
     ref = ref or datetime.now().astimezone().date()
+    fast = _fast_year_classify(row.get("rowTime") or "", start_date, end_date)
+    if fast is not None:
+        return fast
     if row_last_msg_in_date_range(row, start_date, end_date, ref):
         return "in_range"
     list_label = row.get("rowTime") or ""
@@ -1117,18 +1233,19 @@ def classify_row_date_for_range(
     is_time_only = bool(re.fullmatch(r"\d{1,2}:\d{2}", compact))
     msg_day = infer_last_msg_date_from_list_label(list_label, ref)
     if is_time_only:
+        # ساعت روی فهرست یعنی امروز.
         if end_date is not None and ref > end_date:
             return "too_new"
         if start_date is not None and ref < start_date:
             return "too_old"
-        return "unknown"
+        return "in_range"
     if msg_day is None:
         return "unknown"
     if end_date is not None and msg_day > end_date:
         return "too_new"
     if start_date is not None and msg_day < start_date:
         return "too_old"
-    return "unknown"
+    return "in_range"
 
 
 def format_date_range_filter(start_date: date | None, end_date: date | None) -> str:
@@ -1429,7 +1546,7 @@ def _excel_cell_text(value) -> str:
     return text
 
 
-def _parse_phone_table_rows(fieldnames, row_dicts, stop=None, *, first_row_number=2):
+def _parse_phone_table_rows(fieldnames, row_dicts, stop=None, *, first_row_number=2, skipped=None):
     fields = {(f or "").strip().lower(): f for f in (fieldnames or []) if f}
     if "phone" not in fields:
         raise ValueError("ستون phone در فایل لازم است.")
@@ -1469,19 +1586,31 @@ def _parse_phone_table_rows(fieldnames, row_dicts, stop=None, *, first_row_numbe
                 }
             )
         except ValueError as exc:
-            raise ValueError(f"ردیف {ix}: {exc}") from exc
+            # ردیف نادرست یا تکراری را رد می‌کنیم و بقیهٔ فایل را ادامه می‌دهیم.
+            if skipped is not None:
+                skipped.append(
+                    {
+                        "row": ix,
+                        "phone": (raw.get(phone_key) or "").strip(),
+                        "reason": str(exc),
+                    }
+                )
+            continue
     if not rows:
-        raise ValueError("هیچ شماره‌ای در فایل نیست.")
+        suffix = f" ({len(skipped)} ردیف رد شد)" if skipped else ""
+        raise ValueError("هیچ شمارهٔ معتبری در فایل نیست." + suffix)
     return rows
 
 
-def read_phone_csv(path, stop=None):
+def read_phone_csv(path, stop=None, *, skipped=None):
     with Path(path).open("r", encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
-        return _parse_phone_table_rows(reader.fieldnames, reader, stop, first_row_number=2)
+        return _parse_phone_table_rows(
+            reader.fieldnames, reader, stop, first_row_number=2, skipped=skipped
+        )
 
 
-def read_phone_xlsx(path, stop=None):
+def read_phone_xlsx(path, stop=None, *, skipped=None):
     try:
         import openpyxl
     except ImportError as exc:
@@ -1515,17 +1644,17 @@ def read_phone_xlsx(path, stop=None):
             if not phone_val.strip():
                 continue
             dict_rows.append(raw)
-        return _parse_phone_table_rows(headers, dict_rows, stop, first_row_number=2)
+        return _parse_phone_table_rows(headers, dict_rows, stop, first_row_number=2, skipped=skipped)
     finally:
         wb.close()
 
 
-def read_phone_list(path, stop=None):
+def read_phone_list(path, stop=None, *, skipped=None):
     suffix = Path(path).suffix.lower()
     if suffix == ".csv":
-        return read_phone_csv(path, stop)
+        return read_phone_csv(path, stop, skipped=skipped)
     if suffix in (".xlsx", ".xlsm"):
-        return read_phone_xlsx(path, stop)
+        return read_phone_xlsx(path, stop, skipped=skipped)
     raise ValueError("فرمت فایل پشتیبانی نمی‌شود؛ CSV یا XLSX (.xlsx) انتخاب کنید.")
 
 
@@ -1534,6 +1663,27 @@ class DuplicateRecipientsError(ValueError):
         self.submitted=tuple(submitted)
         self.uncertain=tuple(uncertain)
         super().__init__("بعضی گیرندگان سابقه ارسال ثبت‌شده یا نامشخص دارند؛ پیش از ادامه بررسی کنید.")
+
+
+def _chrome_executable() -> str | None:
+    candidates = (
+        os.environ.get("CHROME_EXE"),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        str(Path.home() / "AppData" / "Local" / "Google" / "Chrome" / "Application" / "chrome.exe"),
+    )
+    for c in candidates:
+        if c and Path(c).is_file():
+            return c
+    return shutil.which("chrome") or shutil.which("google-chrome")
+
+
+def _cdp_alive(port: int) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/json/version", timeout=1.2) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
 
 
 class Application:
@@ -1567,6 +1717,15 @@ class Application:
         self.current = self.data_dir / "current.json"
         self.mutex = threading.RLock()
         self.stop_event = threading.Event()
+        self.browser_release = threading.Event()
+        self.browser_hold = False
+        self._browser_lock = threading.Lock()
+        self._browser_queue = queue.Queue()
+        self._browser_ready = threading.Event()
+        self._browser_thread = None
+        self._browser_page = None
+        self._browser_proc_pid = None
+        self._last_browser_reused = False
         self.manual_event = threading.Event()
         self.manual_decision = None
         self.manual_prompt = None
@@ -1576,6 +1735,7 @@ class Application:
         self.preview = []
         self.preview_token = None
         self.preview_source = "personal"
+        self.phone_list_skipped = []
         self.state = None
         self.login_ready = False
         self._phone_new_chat_ready = False
@@ -2036,43 +2196,37 @@ class Application:
                 if end_date is not None:
                     parts.append(f"تا={format_jalali_date(end_date)} ({end_date.isoformat()})")
                 self.log("بازهٔ انتخاب‌شده: " + " · ".join(parts))
-            collected, chats = self._collect_all_personal_chats(page, network)
-            self.log(
-                f"فهرست شخصی: {len(collected)} گفتگو. "
-                f"بررسی تاریخ آخرین پیام برای بازه {range_label}…"
-            )
-            if not collected:
-                raise RuntimeError(
-                    "فهرست شخصی ایتا خالی خوانده شد (۰ گفتگو). تب «شخصی» را در همان پنجرهٔ کروم "
-                    "ببینید؛ اگر گفتگو دارید یک‌بار F5 بزنید و دوباره «دریافت گیرندگان» را بزنید."
+            matched: list[dict] = []
+
+            def on_in_range(row, chats):
+                matched.append(
+                    {
+                        "id": row["id"],
+                        "name": row.get("name") or row["id"],
+                        "rank": len(matched) + 1,
+                        "list_time": row.get("rowTime") or "",
+                    }
                 )
-            matched, skipped_no_ts = self._match_personal_chats_for_date_range(
-                page, network, collected, start_date, end_date
+
+            found = self._for_each_date_range_personal(
+                page,
+                network,
+                start_d=start_date,
+                end_d=end_date,
+                skip=set(),
+                range_label=range_label,
+                on_in_range=on_in_range,
+                mutates_list=False,
             )
             if not matched:
-                note = ""
-                if skipped_no_ts:
-                    note = f" ({skipped_no_ts} گفتگو بدون زمان قابل‌خواندن)"
-                samples = [
-                    (row.get("name"), row.get("rowTime"))
-                    for row in list(collected.values())[:10]
-                ]
-                if samples:
-                    self.log("نمونهٔ زمان روی فهرست (نام، زمان): " + " · ".join(
-                        f"{n or '?'}={t or '—'}" for n, t in samples
-                    ))
                 raise RuntimeError(
-                    f"هیچ گفتگویی با آخرین پیام در بازه {range_label} پیدا نشد "
-                    f"(از {len(collected)} گفتگوی فهرست).{note}"
+                    f"هیچ گفتگویی با آخرین پیام در بازه {range_label} روی فهرست پیدا نشد."
                 )
             with self.mutex:
                 self.preview = matched
                 self.preview_token = secrets.token_hex(16)
                 self.login_ready = True
-            self.log(
-                f"بازه تاریخ: {len(matched)} گیرنده از {len(collected)} گفتگو "
-                f"(آخرین پیام: {range_label})."
-            )
+            self.log(f"بازه تاریخ: {found} گیرنده (آخرین پیام: {range_label}).")
 
         self.browser(action)
 
@@ -2170,11 +2324,21 @@ class Application:
             self.preview = []
             self.preview_token = None
             self.preview_source = "phone_list"
-        rows = read_phone_list(path, self.stop_event)
+            self.phone_list_skipped = []
+        skipped = []
+        rows = read_phone_list(path, self.stop_event, skipped=skipped)
         with self.mutex:
             self.preview = rows
             self.preview_token = secrets.token_hex(16)
+            self.phone_list_skipped = skipped
         self.log(f"لیست شماره: {len(rows)} مخاطب بارگذاری شد.")
+        if skipped:
+            sample = " · ".join(
+                f"ردیف {s['row']}: {s['reason']}" for s in skipped[:8]
+            )
+            self.log(
+                f"{len(skipped)} ردیف تکراری/نادرست رد شد و بقیه ادامه یافت ({sample})."
+            )
         self.log("پس از انتخاب گیرندگان و تأیید هشدار، ارسال خودکار انجام می‌شود.")
 
     def discover_admin_channels(self):
@@ -2579,43 +2743,199 @@ class Application:
                 return
             self._focus_browser_page_for_user(page)
 
-    def browser(self, action):
-        # A separate Playwright instance per worker thread.
-        from playwright.sync_api import sync_playwright
-        with sync_playwright() as p:
-            context = p.chromium.launch_persistent_context(
-                user_data_dir=str(self.profile), channel="chrome", headless=False, no_viewport=True,
-                chromium_sandbox=True, args=["--start-maximized", "--window-size=1440,900"],
-            )
+    def _browser_info_path(self):
+        return self.data_dir / "browser_cdp.json"
+
+    def _read_browser_info(self):
+        try:
+            data = read_json(self._browser_info_path())
+            if isinstance(data, dict) and data.get("port"):
+                return data
+        except Exception:
+            pass
+        return {}
+
+    def _spawn_detached_chrome(self, port: int) -> int:
+        exe = _chrome_executable()
+        if not exe:
+            raise RuntimeError("Google Chrome پیدا نشد؛ برای باز نگه داشتن جداگانهٔ مرورگر، Chrome لازم است.")
+        args = [
+            exe,
+            f"--user-data-dir={self.profile}",
+            f"--remote-debugging-port={port}",
+            "--remote-allow-origins=*",
+            "--start-maximized", "--window-size=1440,900",
+            "--no-first-run", "--no-default-browser-check",
+            "https://web.eitaa.com",
+        ]
+        flags = 0
+        if os.name == "nt":
+            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        proc = subprocess.Popen(args, creationflags=flags, close_fds=True)
+        return proc.pid
+
+    def _ensure_detached_chrome(self):
+        """به کروم جداگانهٔ قبلی وصل می‌شود یا اگر بسته باشد، جداگانه راه می‌اندازد."""
+        import socket
+        info = self._read_browser_info()
+        port = info.get("port")
+        if port and _cdp_alive(port):
+            return int(port), info.get("pid"), True
+        chosen = None
+        for p in range(9222, 9240):
+            if _cdp_alive(p):
+                continue
             try:
-                page = context.pages[0] if context.pages else context.new_page()
-                try:
-                    cdp = context.new_cdp_session(page)
-                    win = cdp.send("Browser.getWindowForTarget")
-                    cdp.send("Browser.setWindowBounds", {"windowId": win["windowId"], "bounds": {"windowState": "maximized"}})
-                except Exception:
-                    pass
-                network = []
-                page.on("response", lambda response: network.append(True) if response.status == 429 else None)
+                with socket.socket() as s:
+                    s.bind(("127.0.0.1", p))
+                chosen = p
+                break
+            except OSError:
+                continue
+        if chosen is None:
+            raise RuntimeError("پورت آزاد برای اتصال جداگانه به کروم پیدا نشد.")
+        pid = self._spawn_detached_chrome(chosen)
+        atomic_json(self._browser_info_path(), {"port": chosen, "pid": pid})
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline and not _cdp_alive(chosen):
+            time.sleep(0.3)
+        if not _cdp_alive(chosen):
+            raise RuntimeError("کروم جداگانه راه‌اندازی نشد؛ اتصال CDP برقرار نشد.")
+        return chosen, pid, False
+
+    def _browser_worker(self):
+        """به کروم مستقل متصل می‌شود؛ بسته شدن برنامه نه کروم را می‌بندد و نه اسکرول را از بین می‌برد."""
+        from playwright.sync_api import sync_playwright
+        pw = None
+        try:
+            port, pid, already_open = self._ensure_detached_chrome()
+            self._browser_proc_pid = pid
+            self._last_browser_reused = already_open
+            pw = sync_playwright().start()
+            browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+            page = None
+            for ctx in browser.contexts:
+                for p in ctx.pages:
+                    if "eitaa.com" in (p.url or ""):
+                        page = p
+                        break
+                if page is not None:
+                    break
+            if page is None:
+                ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            network = []
+            page.on("response", lambda response: network.append(True) if response.status == 429 else None)
+            if "eitaa.com" not in (page.url or ""):
                 page.goto("https://web.eitaa.com", wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(250)
+            page.wait_for_timeout(250)
+            try:
+                self._focus_browser_page_for_user(page)
+            except Exception:
+                pass
+            self._browser_page = page
+            self._browser_ready.set()
+            self.log(
+                "مرورگر ایتا به‌صورت مستقل باز است؛ بستن برنامه آن را نمی‌بندد و موقعیت اسکرول حفظ می‌شود."
+            )
+            while True:
+                task = self._browser_queue.get()
+                if task is None:  # درخواست صریح بستن توسط کاربر
+                    break
+                action, done, box = task
                 try:
-                    self._focus_browser_page_for_user(page)
+                    if page.is_closed():
+                        raise RuntimeError("مرورگر توسط کاربر بسته شد؛ برای ادامه، عملیات تازه بزنید.")
+                    box["result"] = action(page, network)
+                except BaseException as exc:
+                    box["exc"] = exc
+                finally:
+                    done.set()
+        except BaseException as exc:
+            self.log("خطای راه‌اندازی مرورگر: " + str(exc))
+            while True:
+                try:
+                    task = self._browser_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if task is None:
+                    break
+                _action, done, box = task
+                box["exc"] = exc
+                done.set()
+        finally:
+            self._browser_ready.clear()
+            self._browser_page = None
+            self._browser_thread = None
+            # فقط قطع اتصال CDP؛ کروم مستقل باز می‌ماند.
+            if pw is not None:
+                try:
+                    pw.stop()
                 except Exception:
                     pass
-                try:
-                    action(page, network)
-                except Exception as exc:
-                    self.log("خطای مرورگر: " + str(exc))
-                    # Leave the visible browser available briefly for diagnosis, never retry a send.
-                    if not self.stop_event.is_set():
-                        self.log("مرورگر برای بررسی، حداکثر ۱۵ ثانیه باز می‌ماند؛ با توقف می‌توانید آن را ببندید.")
-                        deadline = time.monotonic() + 15
-                        while time.monotonic() < deadline and not self.stop_event.is_set() and not page.is_closed():
-                            page.wait_for_timeout(250)
-                    raise
-            finally:
-                context.close()
+
+    def browser(self, action):
+        """اجرای عملیات روی همان مرورگر باز؛ در صورت بسته شدن توسط کاربر، برای عملیات بعدی دوباره باز می‌شود."""
+        with self._browser_lock:
+            reused = bool(
+                self._browser_thread
+                and self._browser_thread.is_alive()
+                and self._browser_page is not None
+                and not self._browser_page.is_closed()
+            )
+            self._last_browser_reused = reused
+            if not (
+                self._browser_thread
+                and self._browser_thread.is_alive()
+                and self._browser_page is not None
+                and not self._browser_page.is_closed()
+            ):
+                old = self._browser_thread
+                if old and old.is_alive():
+                    try:
+                        self._browser_queue.put(None)
+                    except Exception:
+                        pass
+                    old.join(timeout=5)
+                self._browser_ready.clear()
+                self._browser_thread = threading.Thread(
+                    target=self._browser_worker, daemon=True, name="eitaa-browser"
+                )
+                self._browser_thread.start()
+                if not self._browser_ready.wait(timeout=90):
+                    raise RuntimeError("مرورگر ایتا باز نشد؛ پنجرهٔ کروم/پروفایل را بررسی کنید.")
+        done = threading.Event()
+        box = {}
+        self._browser_queue.put((action, done, box))
+        done.wait()
+        if "exc" in box:
+            raise box["exc"]
+        return box.get("result")
+
+    def close_browser(self):
+        """فقط با درخواست صریح کاربر کروم مستقل بسته می‌شود."""
+        with self._browser_lock:
+            thread = self._browser_thread
+            if thread and thread.is_alive():
+                self._browser_queue.put(None)
+                thread.join(timeout=15)
+        pid = (self._read_browser_info() or {}).get("pid") or getattr(self, "_browser_proc_pid", None)
+        if pid:
+            try:
+                if os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                    )
+                else:
+                    os.kill(int(pid), 15)
+            except Exception:
+                pass
+        try:
+            self._browser_info_path().unlink()
+        except Exception:
+            pass
+        self._browser_proc_pid = None
 
     def login(self):
         def action(page, network):
@@ -2689,8 +3009,11 @@ class Application:
     def inspect_account(self):
         """Open the signed-in Eitaa window with no send or range work."""
         def action(page, network):
-            self.log("پنجره حساب باز شد. چیزی ارسال نمی‌شود؛ گفتگوها را خودتان بررسی کنید.")
-            self.log("برای بستن پنجره، «توقف» را در برنامه بزنید یا خود پنجره مرورگر را ببندید.")
+            self.log("پنجره حساب باز شد. چیزی ارسال نمی‌شود؛ گفتگوها را خودتان بررسی و اسکرول کنید.")
+            self.log(
+                "مرورگر باز می‌ماند؛ هر عملیاتی را می‌توانید روی همان جای فعلی فهرست اجرا کنید، "
+                "و برای بستن، دکمه «بستن مرورگر» یا خود پنجرهٔ کروم را ببندید."
+            )
             try:
                 tab = page.locator(PERSONAL_TAB + ":visible")
                 deadline = time.monotonic() + 45
@@ -2710,14 +3033,7 @@ class Application:
                         self.login_ready = True
             except Exception as exc:
                 self.log("صفحه ایتا باز است؛ تب شخصی خودکار فعال نشد: " + str(exc)[:200])
-            while not self.stop_event.is_set():
-                try:
-                    if page.is_closed():
-                        break
-                    page.wait_for_timeout(400)
-                except Exception:
-                    break
-            self.log("مشاهده حساب پایان یافت.")
+            self.log("مشاهده حساب پایان یافت؛ مرورگر باز نگه داشته شد.")
         self.browser(action)
 
     def personal(self, page, network):
@@ -4084,6 +4400,79 @@ class Application:
         except Exception as exc:
             self.pause(exc)
 
+    def _nudge_personal_dialogs_load_more(self, page, chats):
+        """وقتی اسکرول به انتهای ردیف‌های بارگذاری‌شده رسید، بارگذاری قدیمی‌ترها را در ایتا وب تحریک کن."""
+        try:
+            chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "bottom"})
+        except Exception:
+            pass
+        try:
+            return page.evaluate(
+                """() => {
+                    const tried = [];
+                    try {
+                        if (typeof appDialogsManager !== 'undefined' && appDialogsManager.loadMoreDialogs) {
+                            appDialogsManager.loadMoreDialogs();
+                            tried.push('loadMoreDialogs');
+                        }
+                    } catch (e) {}
+                    try {
+                        if (typeof appDialogsManager !== 'undefined' && appDialogsManager.loadDialogs) {
+                            appDialogsManager.loadDialogs();
+                            tried.push('loadDialogs');
+                        }
+                    } catch (e) {}
+                    const ul = document.querySelector('ul[aria-label="Chats: شخصی"]');
+                    let e = ul, scroller = null;
+                    while (e && e !== document.documentElement) {
+                        if (e.clientHeight > 0 && /auto|scroll|overlay/.test(getComputedStyle(e).overflowY)) {
+                            scroller = e;
+                            if (e.scrollHeight > e.clientHeight + 1) break;
+                        }
+                        e = e.parentElement;
+                    }
+                    return {
+                        tried,
+                        rows: ul ? ul.querySelectorAll('a.chatlist-chat[data-peer-id]').length : 0,
+                        scrollHeight: scroller ? scroller.scrollHeight : 0,
+                        clientHeight: scroller ? scroller.clientHeight : 0,
+                    };
+                }"""
+            )
+        except Exception:
+            return None
+
+    def _personal_list_diagnostics(self, page, chats):
+        try:
+            return page.evaluate(
+                """() => {
+                    const ul = document.querySelector('ul[aria-label="Chats: شخصی"]');
+                    let e = ul, sc = null;
+                    while (e && e !== document.documentElement) {
+                        if (e.clientHeight > 0 && /auto|scroll|overlay/.test(getComputedStyle(e).overflowY)) {
+                            sc = e;
+                            if (e.scrollHeight > e.clientHeight + 1) break;
+                        }
+                        e = e.parentElement;
+                    }
+                    const rows = ul ? [...ul.querySelectorAll('a.chatlist-chat[data-peer-id]')] : [];
+                    const timeOf = (el) => (el.querySelector('.dialog-title-details .message-time .i18n, .message-time')?.innerText || '').trim();
+                    return {
+                        loadedRows: rows.length,
+                        scrollHeight: sc ? sc.scrollHeight : 0,
+                        clientHeight: sc ? sc.clientHeight : 0,
+                        scrollTop: sc ? sc.scrollTop : 0,
+                        firstTime: rows.length ? timeOf(rows[0]) : '',
+                        lastTime: rows.length ? timeOf(rows[rows.length - 1]) : '',
+                        hasLoadMore: typeof appDialogsManager !== 'undefined'
+                            && !!(appDialogsManager.loadMoreDialogs || appDialogsManager.loadDialogs),
+                        skeletons: ul ? ul.querySelectorAll('[class*="skeleton"], [class*="placeholder"], .is-loading').length : 0,
+                    };
+                }"""
+            )
+        except Exception:
+            return {}
+
     def send_walk(self):
         send_key = self.send_key
         if send_key not in ("Enter", "Control+Enter"):
@@ -4103,7 +4492,6 @@ class Application:
                 self.log(f"{len(blocked_now)} مخاطب در لیست مسدودی برنامه است.")
             chats = self.ensure_personal_tab(page, network)
             idle_since = None
-            restarted = False
             sent_here = 0
             while True:
                 self.check(page, network)
@@ -4112,7 +4500,6 @@ class Application:
                 nxt = next((row for row in batch if row.get("eligible") and row["id"] not in skip), None)
                 if nxt:
                     idle_since = None
-                    restarted = False
                     person = {"id": nxt["id"], "name": nxt["name"], "rank": sent_here + 1 + len(skip),
                               "status": "pending", "error": None}
                     with self.mutex:
@@ -4149,51 +4536,34 @@ class Application:
                         continue
                     page.wait_for_timeout(180)
                     continue
-                if sent_here == 0:
-                    vis = len(batch)
-                    elig = sum(1 for r in batch if r.get("eligible"))
-                    names = "، ".join((r.get("name") or r.get("id") or "?") for r in batch[:6])
-                    self.log(
-                        f"بدون اسکرول تمام شد: {vis} ردیف روی صفحه، {elig} پیوی قابل ارسال"
-                        + (f" ({names})" if names else "")
-                        + (f"؛ ردشده از قبل: {len(skip)}" if skip else "")
-                        + "."
-                    )
-                    break
-                offset = chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "advance", "stride": 0.55})
+                offset = chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "advance", "stride": 0.75})
                 moved = offset is not None and offset["after"] > offset["before"] + 0.5
                 if moved:
                     idle_since = None
-                    page.wait_for_timeout(280)
+                    page.wait_for_timeout(180)
                     continue
+                # به انتهای بخش بارگذاری‌شده رسیدیم: بدون تعویض تب و بدون پرش اسکرول،
+                # بارگذاری قدیمی‌ترها را تحریک می‌کنیم تا یا ردیف تازه بیاید یا کاربر توقف بزند.
                 if idle_since is None:
                     idle_since = time.monotonic()
-                    self.log("انتهای بخش فعلی فهرست؛ منتظر ردیف تازه یا پایان…")
-                if time.monotonic() - idle_since < 8:
-                    page.wait_for_timeout(500)
-                    continue
-                if not restarted:
-                    restarted = True
-                    idle_since = None
-                    self.log("یک‌بار از بالای فهرست شخصی دوباره می‌گردیم تا مورد جامانده نماند.")
-                    chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
-                    page.wait_for_timeout(400)
-                    continue
-                break
-            with self.mutex:
-                self.state["paused"] = False
-                self.state["pause_reason"] = None
-                summary = self.walk_report_text()
-                self.save()
-            self.log(f"ارسال به همه پیوی‌های قابل مشاهده تمام شد. در این اجرا {sent_here} پیام ارسال شد.")
-            self.log(summary)
-            self._log_skip_summary()
+                    info = self._nudge_personal_dialogs_load_more(page, chats)
+                    self.log(
+                        "انتهای بخش فعلی فهرست؛ تلاش برای بارگذاری گفتگوهای قدیمی‌تر… "
+                        + json.dumps(info or {}, ensure_ascii=False)
+                    )
+                waited = time.monotonic() - idle_since
+                if int(waited) > 0 and int(waited) % 10 == 0:
+                    diag = self._personal_list_diagnostics(page, chats)
+                    self.log("در انتظار بارگذاری گفتگوهای قدیمی‌تر… " + json.dumps(diag or {}, ensure_ascii=False))
+                    self._nudge_personal_dialogs_load_more(page, chats)
+                page.wait_for_timeout(400)
+                continue
         try:
             self.browser(action)
         except Exception as exc:
             self.pause(exc)
 
-    def _scan_personal_date_range_targets(
+    def _for_each_date_range_personal(
         self,
         page,
         network,
@@ -4202,114 +4572,116 @@ class Application:
         end_d: date | None,
         skip: set,
         range_label: str,
-    ) -> list[dict]:
-        """Scroll personal list (new→old) and collect rows whose last message is in range."""
-        chats = self.ensure_personal_tab(page, network, wait_list=False)
-        self._personal_chat_list_scroll_top(page, chats, hard=True)
+        on_in_range,
+        mutates_list: bool = True,
+    ) -> int:
+        """اسکن سریع فهرست شخصی فقط از روی برچسب ردیف؛ هرگز چت باز نمی‌کند."""
         today_ref = datetime.now().astimezone().date()
-        targets: list[dict] = []
-        seen: set[str] = set()
-        entered_range = False
-        idle_since = None
-        restarted = False
-        steps = 0
-        self.log(f"اسکن فهرست برای بازه {range_label} (از «تا» به «از»)…")
+        try:
+            import jdatetime as jdt
+            to_jalali = lambda d: jdt.date.fromgregorian(date=d)
+            ref_year = to_jalali(today_ref).year
+        except ImportError:
+            to_jalali = lambda d: None
+            ref_year = today_ref.year - 621
+        start_ymd = (
+            [to_jalali(start_d).year, to_jalali(start_d).month, to_jalali(start_d).day]
+            if start_d and to_jalali(start_d) else None
+        )
+        end_ymd = (
+            [to_jalali(end_d).year, to_jalali(end_d).month, to_jalali(end_d).day]
+            if end_d and to_jalali(end_d) else None
+        )
 
-        def batch_kinds(batch: list[dict]) -> list[str]:
-            out = []
-            for row in batch:
-                if not row.get("eligible") or row["id"] in skip or row["id"] in seen:
-                    continue
-                out.append(classify_row_date_for_range(row, start_d, end_d, today_ref))
-            return out
+        chats = self.ensure_personal_tab(page, network, wait_list=False)
+        if getattr(self, "_last_browser_reused", False):
+            self.log("از همان جای فعلی فهرست شخصی (اسکرول‌شده در مرورگر باز) ادامه می‌دهیم.")
+        else:
+            self._personal_chat_list_scroll_top(page, chats, hard=True)
+        try:
+            page.evaluate("(ids) => { window.__eitaaSkip = new Set(ids); }", list(skip))
+        except Exception:
+            pass
+        self.log(f"پیمایش سریع فهرست برای بازه {range_label} (فقط از روی ردیف‌ها، بدون باز کردن چت)…")
 
-        for step in range(2200):
-            steps = step + 1
+        handled = 0
+        unknown_logged = 0
+        bottom_since = None
+        total_steps = 0
+        while True:
             self.check(page, network)
-            chats = self.ensure_personal_tab(page, network, wait_list=False)
-            batch = chats.evaluate(LIST_ROWS_JS) or []
-            kinds = batch_kinds(batch)
-            for row in sorted(
-                [r for r in batch if r.get("eligible") and r["id"] not in skip and r["id"] not in seen],
-                key=lambda r: r.get("pos", 0),
-            ):
-                pid = row["id"]
+            res = page.evaluate(
+                PERSONAL_DATE_SCAN_JS,
+                {
+                    "start": start_ymd,
+                    "end": end_ymd,
+                    "refYear": ref_year,
+                    "maxSteps": 250,
+                    "limit": 1 if mutates_list else 60,
+                    "stride": 1.1,
+                },
+            ) or {}
+            if res.get("error"):
+                raise RuntimeError("فهرست شخصی ایتا در دسترس نیست: " + str(res["error"]))
+            total_steps += int(res.get("steps") or 0)
+            rows = res.get("rows") or []
+            for row in rows:
+                skip.add(row["id"])
+                try:
+                    page.evaluate(
+                        "(id) => window.__eitaaSkip && window.__eitaaSkip.add(String(id))",
+                        row["id"],
+                    )
+                except Exception:
+                    pass
                 kind = classify_row_date_for_range(row, start_d, end_d, today_ref)
-                if kind == "too_new":
-                    continue
-                if kind == "in_range":
-                    entered_range = True
-                    targets.append(row)
-                    seen.add(pid)
-                    continue
                 if kind == "unknown":
-                    person = {"id": pid, "name": row.get("name") or pid}
-                    msg_day = self._date_range_msg_day_in_chat(page, network, chats, person)
-                    chats = self.ensure_personal_tab(page, network, wait_list=False)
-                    seen.add(pid)
-                    if msg_day is None:
-                        continue
-                    if msg_day_matches_date_filter(
-                        msg_day,
-                        row.get("rowTime") or "",
-                        start_date=start_d,
-                        end_date=end_d,
-                        ref=today_ref,
-                    ):
-                        entered_range = True
-                        targets.append(row)
+                    # برچسب ناخوانا: بدون باز کردن چت رد می‌شود تا سرعت حفظ شود.
+                    if unknown_logged < 5:
+                        unknown_logged += 1
+                        self.log(
+                            "برچسب تاریخ ناشناخته رد شد: "
+                            f"{row.get('name') or row.get('id')}={row.get('rowTime') or '—'}"
+                        )
                     continue
-                if kind == "too_old":
-                    seen.add(pid)
-
-            if entered_range and kinds and all(k == "too_old" for k in kinds):
-                self.log("به تاریخ «از» در فهرست رسیدیم؛ پایان اسکن.")
+                if kind != "in_range":
+                    continue
+                chats = self.ensure_personal_tab(page, network, wait_list=False)
+                on_in_range(row, chats)
+                handled += 1
+                bottom_since = None
+            if res.get("reachedOlder"):
+                self.log(f"به تاریخ «از» رسیدیم؛ پایان ({total_steps} گام اسکرول، {handled} در بازه).")
                 break
-            if not entered_range and kinds and all(k == "too_old" for k in kinds):
-                self.log("فهرست visible قدیمی‌تر از «از» است؛ در این بخش کسی در بازه نبود.")
-                break
-
-            offset = chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "advance", "stride": 0.55})
-            moved = offset is not None and offset["after"] > offset["before"] + 0.5
-            at_bottom = (
-                offset is not None
-                and offset.get("max", 0) > 8
-                and offset.get("after", 0) >= offset.get("max", 0) - 2
-            )
-            if at_bottom:
-                self.log("انتهای فهرست شخصی؛ پایان اسکن.")
-                break
-            if moved:
-                idle_since = None
-                page.wait_for_timeout(260)
-                if step % 20 == 0:
-                    self.log(f"اسکن فهرست… {len(targets)} در بازه تا اینجا ({step + 1} گام)")
-                continue
-            if idle_since is None:
-                idle_since = time.monotonic()
-            if time.monotonic() - idle_since < 8:
-                page.wait_for_timeout(450)
-                continue
-            if not restarted:
-                restarted = True
-                idle_since = None
-                chats.evaluate(CHAT_LIST_SCROLL_JS, arg={"mode": "top"})
+            if res.get("bottom") or res.get("waiting") or (not rows and not (res.get("steps") or 0)):
+                # بدون تعویض تب و بدون پرش اسکرول؛ فقط بارگذاری قدیمی‌ترها را تحریک و صبر می‌کنیم.
+                if bottom_since is None:
+                    bottom_since = time.monotonic()
+                    info = self._nudge_personal_dialogs_load_more(page, chats)
+                    self.log(
+                        "انتهای بخش فعلی فهرست؛ تلاش برای بارگذاری قدیمی‌ترها… "
+                        + json.dumps(info or {}, ensure_ascii=False)
+                    )
+                waited = time.monotonic() - bottom_since
+                if int(waited) > 0 and int(waited) % 10 == 0:
+                    diag = self._personal_list_diagnostics(page, chats)
+                    self.log("در انتظار بارگذاری گفتگوهای قدیمی‌تر… " + json.dumps(diag or {}, ensure_ascii=False))
+                    self._nudge_personal_dialogs_load_more(page, chats)
                 page.wait_for_timeout(400)
                 continue
-            break
-
-        if not targets and steps > 0:
-            sample = (chats.evaluate(LIST_ROWS_JS) or [])[:8]
+            bottom_since = None
+        if handled == 0:
+            sample = [
+                (r.get("name"), r.get("rowTime"))
+                for r in (chats.evaluate(LIST_ROWS_JS) or [])[:6]
+                if r.get("eligible")
+            ]
             if sample:
                 self.log(
-                    "نمونه زمان فهرست: "
-                    + " · ".join(
-                        f"{r.get('name', '?')}={r.get('rowTime') or '—'}"
-                        for r in sample
-                        if r.get("eligible")
-                    )
+                    "نمونه تاریخ ردیف‌های فهرست (نام، تاریخ): "
+                    + " · ".join(f"{n or '?'}={t or '—'}" for n, t in sample)
                 )
-        return targets
+        return handled
 
     def send_date_range_walk(self):
         send_key = self.send_key
@@ -4339,21 +4711,10 @@ class Application:
             if blocked_n:
                 self.log(f"{blocked_n} مخاطب مسدود در برنامه رد می‌شوند.")
             range_label = format_date_range_filter(start_d, end_d)
-            targets = self._scan_personal_date_range_targets(
-                page,
-                network,
-                start_d=start_d,
-                end_d=end_d,
-                skip=skip,
-                range_label=range_label,
-            )
-            queue = [row for row in targets if row["id"] not in skip]
-            self.log(f"{len(queue)} گیرنده در بازه برای ارسال (از {len(targets)} شناسایی‌شده).")
             sent_here = 0
-            chats = self.ensure_personal_tab(page, network, wait_list=False)
-            for row in queue:
-                self.check(page, network)
-                chats = self.ensure_personal_tab(page, network, wait_list=False)
+
+            def on_in_range(row, chats):
+                nonlocal sent_here
                 person = {
                     "id": row["id"],
                     "name": row.get("name") or row["id"],
@@ -4367,8 +4728,7 @@ class Application:
                     )
                     if existing:
                         if existing["status"] != "pending":
-                            skip.add(person["id"])
-                            continue
+                            return
                         person = existing
                     else:
                         self.state["recipients"].append(person)
@@ -4379,19 +4739,26 @@ class Application:
                         f"ارسال به {person['name']} (زمان فهرست: {row.get('rowTime', '')})…"
                     )
                     self.deliver_open_chat(page, network, person, send_key, chat, chats=chats)
-                    skip.add(person["id"])
                     sent_here += 1
                     with self.mutex:
                         self.walk_report_text()
                         self.save()
-                    self.log(f"{person['name']}: ارسال شد ({sent_here}/{len(queue)} در بازه).")
+                    self.log(f"{person['name']}: ارسال شد ({sent_here} نفر در بازه).")
                 except Exception as exc:
                     if self._is_fatal_send_error(exc):
                         raise
                     self._record_skip(person, exc)
-                    skip.add(person["id"])
-                    chats = self.ensure_personal_tab(page, network, wait_list=False)
                 page.wait_for_timeout(180)
+
+            found = self._for_each_date_range_personal(
+                page,
+                network,
+                start_d=start_d,
+                end_d=end_d,
+                skip=skip,
+                range_label=range_label,
+                on_in_range=on_in_range,
+            )
             with self.mutex:
                 self.state["paused"] = False
                 self.state["pause_reason"] = None
@@ -4399,8 +4766,7 @@ class Application:
                 self.save()
             if sent_here == 0:
                 self.log(f"در فهرست، گفتگویی در بازه {range_label} پیدا نشد یا ارسال ممکن نشد.")
-                self.log("برای تست، «دریافت گیرندگان» با همان بازه را بزنید.")
-            self.log(f"ارسال بازه تاریخ تمام شد. {sent_here} پیام ارسال شد.")
+            self.log(f"ارسال بازه تاریخ تمام شد. {sent_here} پیام ارسال شد (برخورد با {found} در بازه).")
             self.log(summary)
             self._log_skip_summary()
 
